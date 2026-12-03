@@ -5,11 +5,94 @@ import { spawn } from 'node:child_process';
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-function runBuffer(command, args, input, { timeoutMs = 10_000, maxBytes = 8 * 1024 * 1024 } = {}) {
+function isWslEnv(env = process.env) {
+  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true;
+  if (process.platform !== 'linux') return false;
+  try {
+    return /microsoft/i.test(fs.readFileSync('/proc/version', 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+export function encodeOsc52(text, { tmux = false } = {}) {
+  const b64 = Buffer.from(String(text ?? ''), 'utf8').toString('base64');
+  if (tmux) return `\u001bPtmux;\u001b\u001b]52;c;${b64}\u0007\u001b\\`;
+  return `\u001b]52;c;${b64}\u0007`;
+}
+
+function writeOsc52(text, { env = process.env, stream = process.stdout } = {}) {
+  if (!stream || !stream.isTTY || typeof stream.write !== 'function') {
+    throw new Error('OSC 52 clipboard requires a TTY.');
+  }
+  const seq = encodeOsc52(text, { tmux: Boolean(env.TMUX) });
+  stream.write(seq);
+}
+
+function runWrite(command, args, input, { timeoutMs = 6000, env } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      // Ignore stdout so daemons like xclip / wl-copy that fork to serve X11/Wayland
+      // clipboard selections never keep our stdout pipe open and hang until timeout.
+      child = spawn(command, args, {
+        stdio: ['pipe', 'ignore', 'pipe'],
+        windowsHide: true,
+        env: env ? { ...process.env, ...env } : process.env,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    let stderr = '';
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // Already closed.
+      }
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+      finish(new Error(`Clipboard command "${command}" timed out.`));
+    }, timeoutMs);
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk.toString('utf8')}`.slice(-4000);
+    });
+    child.on('error', (error) => finish(error));
+    // Listen to 'exit' rather than 'close' so backgrounded selection-holder children
+    // spawned by xclip / wl-copy do not keep the promise pending.
+    child.on('exit', (code, signal) => {
+      if (code === 0) finish(null);
+      else finish(new Error(stderr.trim() || `Clipboard command "${command}" exited with ${signal || `code ${code}`}.`));
+    });
+    child.stdin.on('error', () => {
+      // Ignore EPIPE when the child exits before reading stdin.
+    });
+    if (input == null) child.stdin.end();
+    else child.stdin.end(String(input), 'utf8');
+  });
+}
+
+function runBuffer(command, args, input, { timeoutMs = 10_000, maxBytes = 8 * 1024 * 1024, env } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: env ? { ...process.env, ...env } : process.env,
+      });
     } catch (error) {
       reject(error);
       return;
@@ -56,57 +139,132 @@ async function run(command, args, input, options) {
   return output.toString('utf8');
 }
 
-function candidates() {
-  if (process.platform === 'win32') {
+const WIN_SET_CLIPBOARD_PS = '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t';
+const WIN_GET_CLIPBOARD_PS = '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw';
+
+export function clipboardCandidates({ platform = process.platform, env = process.env, wsl } = {}) {
+  if (platform === 'win32') {
     return {
-      write: [{ command: 'clip.exe', args: [] }],
+      write: [
+        { command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_SET_CLIPBOARD_PS] },
+        { command: 'pwsh', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_SET_CLIPBOARD_PS] },
+        { command: 'clip.exe', args: [] },
+      ],
       read: [
-        { command: 'powershell.exe', args: ['-NoProfile', '-Command', 'Get-Clipboard -Raw'] },
-        { command: 'pwsh', args: ['-NoProfile', '-Command', 'Get-Clipboard -Raw'] },
+        { command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_GET_CLIPBOARD_PS] },
+        { command: 'pwsh', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_GET_CLIPBOARD_PS] },
       ],
     };
   }
-  if (process.platform === 'darwin') {
-    return {
-      write: [{ command: 'pbcopy', args: [] }],
-      read: [{ command: 'pbpaste', args: [] }],
-    };
+  if (platform === 'darwin') {
+    const utf8Env = { LC_CTYPE: 'UTF-8' };
+    const write = [
+      { command: 'pbcopy', args: [], env: utf8Env },
+    ];
+    const read = [
+      { command: 'pbpaste', args: [], env: utf8Env },
+      { command: 'osascript', args: ['-e', 'the clipboard as text'] },
+    ];
+    if (env.TMUX) {
+      write.push({ command: 'tmux', args: ['load-buffer', '-'] });
+      read.push({ command: 'tmux', args: ['save-buffer', '-'] });
+    }
+    return { write, read };
   }
-  return {
-    write: [
-      { command: 'xclip', args: ['-selection', 'clipboard'] },
-      { command: 'xsel', args: ['--clipboard', '--input'] },
-      { command: 'wl-copy', args: [] },
-    ],
-    read: [
-      { command: 'xclip', args: ['-selection', 'clipboard', '-o'] },
-      { command: 'xsel', args: ['--clipboard', '--output'] },
-      { command: 'wl-paste', args: ['--no-newline'] },
-    ],
-  };
+
+  // Linux / BSD / POSIX: try session-appropriate backends first, then fall back across every tool.
+  const isWayland = Boolean(env.WAYLAND_DISPLAY || env.XDG_SESSION_TYPE === 'wayland');
+  const isX11 = Boolean(env.DISPLAY);
+  const isWsl = wsl ?? isWslEnv(env);
+
+  const waylandWrite = [
+    { command: 'wl-copy', args: [] },
+    { command: 'wl-copy', args: ['--type', 'text/plain;charset=utf-8'] },
+  ];
+  const x11Write = [
+    { command: 'xclip', args: ['-in', '-selection', 'clipboard'] },
+    { command: 'xsel', args: ['--clipboard', '--input'] },
+    { command: 'xsel', args: ['-b', '-i'] },
+  ];
+  const waylandRead = [
+    { command: 'wl-paste', args: ['--no-newline'] },
+    { command: 'wl-paste', args: [] },
+  ];
+  const x11Read = [
+    { command: 'xclip', args: ['-selection', 'clipboard', '-o'] },
+    { command: 'xsel', args: ['--clipboard', '--output'] },
+  ];
+
+  const write = [];
+  const read = [];
+
+  if (isWsl) {
+    write.push(
+      { command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_SET_CLIPBOARD_PS] },
+      { command: 'clip.exe', args: [] },
+      { command: '/mnt/c/Windows/System32/clip.exe', args: [] },
+    );
+    read.push(
+      { command: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_GET_CLIPBOARD_PS] },
+      { command: '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', WIN_GET_CLIPBOARD_PS] },
+    );
+  }
+
+  if (isWayland && !isX11) {
+    write.push(...waylandWrite, ...x11Write);
+    read.push(...waylandRead, ...x11Read);
+  } else if (isWayland && isX11) {
+    write.push(...waylandWrite, ...x11Write);
+    read.push(...waylandRead, ...x11Read);
+  } else {
+    write.push(...x11Write, ...waylandWrite);
+    read.push(...x11Read, ...waylandRead);
+  }
+
+  // Additional Linux / mobile / multiplexer clipboard utilities.
+  write.push({ command: 'termux-clipboard-set', args: [] });
+  read.push({ command: 'termux-clipboard-get', args: [] });
+
+  if (env.TMUX) {
+    write.push({ command: 'tmux', args: ['load-buffer', '-'] });
+    read.push({ command: 'tmux', args: ['save-buffer', '-'] });
+  }
+
+  return { write, read };
 }
 
-export async function writeClipboard(text) {
+export async function writeClipboard(text, options = {}) {
   const value = String(text ?? '');
-  const attempts = candidates().write;
+  const env = options.env || process.env;
+  const attempts = clipboardCandidates({ platform: options.platform || process.platform, env }).write;
   let lastError = null;
   for (const attempt of attempts) {
     try {
-      await run(attempt.command, attempt.args, value);
+      await runWrite(attempt.command, attempt.args, value, { env: attempt.env });
       return;
     } catch (error) {
       lastError = error;
     }
   }
+  // Last-resort universal terminal fallback (works over SSH, headless Linux, Wayland/X11 without tools).
+  if (options.osc52 !== false) {
+    try {
+      writeOsc52(value, { env, stream: options.stream || process.stdout });
+      return;
+    } catch (error) {
+      lastError = lastError || error;
+    }
+  }
   throw lastError || new Error('No clipboard command is available.');
 }
 
-export async function readClipboard() {
-  const attempts = candidates().read;
+export async function readClipboard(options = {}) {
+  const env = options.env || process.env;
+  const attempts = clipboardCandidates({ platform: options.platform || process.platform, env }).read;
   let lastError = null;
   for (const attempt of attempts) {
     try {
-      const output = await run(attempt.command, attempt.args, null);
+      const output = await run(attempt.command, attempt.args, null, { env: attempt.env });
       return output.replace(/\r\n/g, '\n');
     } catch (error) {
       lastError = error;

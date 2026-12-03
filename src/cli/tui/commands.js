@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { saveConfig } from '../config.js';
+import { saveConfig, CHAT_TIMEOUT_OPTIONS, normalizeChatTimeoutSec, formatChatTimeout, chatTimeoutMsFromConfig } from '../config.js';
 import { clearStoredAuth } from '../authStore.js';
 import { bestEffortLogout } from '../commands.js';
 import { createStyler, THEME_NAMES } from '../theme.js';
@@ -39,6 +39,7 @@ export const SLASH_COMMANDS = [
   { name: 'plugins', description: 'Show loaded plugins' },
   { name: 'permissions', description: 'Toggle which tools need approval' },
   { name: 'sound', description: 'Toggle sounds for prompts and finished tasks' },
+  { name: 'timeout', description: 'Set Gatita timeout: 60s, 180s, 240s, unlimited' },
   { name: 'theme', description: 'Switch theme: dark, paper, midnight, ember' },
   { name: 'cwd', description: 'Change the workspace folder' },
   { name: 'image', description: 'Attach an image for a vision model' },
@@ -306,6 +307,37 @@ export async function executeSlashCommand(app, rawName, args = '', raw = '') {
       if (typeof app.openSettings === 'function') app.openSettings();
       else app.openDialog({ type: 'settings', index: 0 });
       return;
+    case 'timeout': {
+      const arg = args.trim().toLowerCase();
+      if (!arg) {
+        if (typeof app.cycleChatTimeout === 'function') {
+          app.cycleChatTimeout();
+        } else {
+          const cur = normalizeChatTimeoutSec(app.config.chatTimeoutSec);
+          const next = CHAT_TIMEOUT_OPTIONS[(CHAT_TIMEOUT_OPTIONS.indexOf(cur) + 1) % CHAT_TIMEOUT_OPTIONS.length];
+          app.config.chatTimeoutSec = next;
+          saveConfig(app.config);
+          app.client?.setChatTimeoutMs?.(chatTimeoutMsFromConfig(app.config));
+          flash(app, `Gatita timeout: ${formatChatTimeout(next)}.`, 'success');
+        }
+        return;
+      }
+      const validTokens = new Set(['60', '60s', '180', '180s', '240', '240s', '0', 'unlimited', 'none', 'off', 'inf', 'infinite']);
+      if (!validTokens.has(arg)) {
+        flash(app, 'Choose a timeout: 60s, 180s, 240s, or unlimited.', 'warning');
+        return;
+      }
+      if (typeof app.setChatTimeout === 'function') {
+        app.setChatTimeout(arg);
+      } else {
+        const next = normalizeChatTimeoutSec(arg);
+        app.config.chatTimeoutSec = next;
+        saveConfig(app.config);
+        app.client?.setChatTimeoutMs?.(chatTimeoutMsFromConfig(app.config));
+        flash(app, `Gatita timeout: ${formatChatTimeout(next)}.`, 'success');
+      }
+      return;
+    }
     case 'model':
       if (!args) {
         app.openDialog({ type: 'models', index: 0, filter: '' });
@@ -601,7 +633,7 @@ export async function executeSlashCommand(app, rawName, args = '', raw = '') {
       }
       const enable = value === 'on';
       if (enable && !app.computer?.available) {
-        flash(app, 'Computer use is only available on Windows right now.', 'danger');
+        flash(app, 'Computer use is not available on this platform (helper missing).', 'danger');
         return;
       }
       app.config.computerUse = enable;

@@ -54,15 +54,22 @@ function parseSseBlock(block) {
   }
 }
 
-export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', timeoutMs = 30_000, chatTimeoutMs = 600_000, fetchImpl } = {}) {
+export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', timeoutMs = 30_000, chatTimeoutMs = 180_000, fetchImpl } = {}) {
   const baseUrl = String(serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, '');
   const fetchFn = fetchImpl || fetch;
+  let activeChatTimeoutMs = chatTimeoutMs;
 
   const client = {
     baseUrl,
     token,
     setToken(value) {
       client.token = String(value || '');
+    },
+    setChatTimeoutMs(value) {
+      activeChatTimeoutMs = value === 0 || value === null || value === Infinity ? 0 : Math.max(1000, Number(value) || 180_000);
+    },
+    getChatTimeoutMs() {
+      return activeChatTimeoutMs;
     },
 
     async request(path, { method = 'GET', body, signal, timeoutMs: override, headers = {} } = {}) {
@@ -184,15 +191,18 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
       return client.request(`/auth/keys/${encodeURIComponent(id)}`, { method: 'DELETE', ...options });
     },
 
-    async streamChat({ messages, tools = [], model, reasoning = 'off', maxTokens, sessionId, signal, onEvent = () => {} }) {
+    async streamEndpoint(endpointPath, bodyPayload, { signal, timeoutMs: streamTimeoutMs, onEvent = () => {}, requestPrefix = 'chat' } = {}) {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), chatTimeoutMs);
+      const effectiveTimeoutMs = streamTimeoutMs !== undefined ? streamTimeoutMs : activeChatTimeoutMs;
+      const timeout = Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0
+        ? setTimeout(() => controller.abort(), effectiveTimeoutMs)
+        : null;
       const onAbort = () => controller.abort();
       signal?.addEventListener('abort', onAbort, { once: true });
-      const requestId = randomId('chat');
+      const requestId = randomId(requestPrefix);
       let response;
       try {
-        response = await fetchFn(`${baseUrl}/chat/completions`, {
+        response = await fetchFn(`${baseUrl}${endpointPath}`, {
           method: 'POST',
           headers: {
             accept: 'text/event-stream',
@@ -202,7 +212,7 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
             'x-gatita-client': CLIENT_VERSION,
             'x-request-id': requestId,
           },
-          body: JSON.stringify({ messages, tools, model, reasoning, maxTokens, sessionId }),
+          body: JSON.stringify(bodyPayload),
           signal: controller.signal,
         });
       } catch (error) {
@@ -300,6 +310,22 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
         throw error;
       }
       return { text, reasoning: reasoningText, toolCalls, usage, done, requestId };
+    },
+
+    streamChat({ messages, tools = [], model, reasoning = 'off', maxTokens, sessionId, signal, timeoutMs, onEvent = () => {} }) {
+      return client.streamEndpoint(
+        '/chat/completions',
+        { messages, tools, model, reasoning, maxTokens, sessionId },
+        { signal, timeoutMs, onEvent, requestPrefix: 'chat' },
+      );
+    },
+
+    streamComputerChat({ messages, tools = [], reasoning, maxTokens, sessionId, context, signal, timeoutMs, onEvent = () => {} }) {
+      return client.streamEndpoint(
+        '/computer/completions',
+        { messages, tools, reasoning, maxTokens, sessionId, context },
+        { signal, timeoutMs, onEvent, requestPrefix: 'cu' },
+      );
     },
   };
 

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import { loadConfig, saveConfig } from './config.js';
+import { loadConfig, saveConfig, chatTimeoutMsFromConfig } from './config.js';
 import { authToken, clearStoredAuth, getStoredAuth, maskToken, readAuthFile, saveStoredAuth } from './authStore.js';
 import { createApiClient, ApiError } from './api.js';
 import { openLocalStore } from './store.js';
@@ -176,8 +176,9 @@ export async function ensureLogin({
   tokenOverride = '',
 } = {}) {
   const directToken = String(tokenOverride || '').trim();
+  const chatTimeoutMs = chatTimeoutMsFromConfig(config);
   if (directToken) {
-    const client = createApiClient({ serverUrl: config.serverUrl, token: directToken });
+    const client = createApiClient({ serverUrl: config.serverUrl, token: directToken, chatTimeoutMs });
     const me = await client.me({ timeoutMs: 15_000 });
     saveStoredAuth(config.serverUrl, {
       token: directToken,
@@ -191,7 +192,7 @@ export async function ensureLogin({
 
   let token = force ? '' : authToken(config.serverUrl);
   if (token) {
-    const client = createApiClient({ serverUrl: config.serverUrl, token });
+    const client = createApiClient({ serverUrl: config.serverUrl, token, chatTimeoutMs });
     try {
       const me = await client.me({ timeoutMs: 10_000 });
       return { client, me, config, source: 'session' };
@@ -637,7 +638,7 @@ export async function runDoctorCommand({ config: providedConfig } = {}) {
   const mcp = loadMcpConfig({ cwd: process.cwd(), config });
   const mcpEnabled = Object.entries(mcp).filter(([, raw]) => raw == null || typeof raw !== 'object' || raw.enabled !== false);
   add('MCP servers', mcpEnabled.length ? 'ok' : 'warn', mcpEnabled.length ? `${mcpEnabled.length} configured (${path.join(paths.home, 'mcp.json')})` : `none configured · run gst mcp discover`);
-  add('Computer use', config.computerUse ? (fs.existsSync(COMPUTER_HELPER_PATH) ? 'ok' : 'warn') : 'warn', config.computerUse ? 'enabled' : 'off (run /computer on in the TUI)');
+  add('Computer use', config.computerUse ? (fs.existsSync(COMPUTER_HELPER_PATH) ? 'ok' : 'warn') : 'warn', config.computerUse ? `enabled (${process.platform})` : `off (run /computer on in the TUI · ${process.platform})`);
 
   let failures = 0;
   let warnings = 0;

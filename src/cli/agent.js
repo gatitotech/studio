@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { estimateMessagesTokens, formatTokens } from '../shared/util.js';
 import { skillsPrompt } from '../skills/index.js';
+import { chatTimeoutMsFromConfig } from './config.js';
+import { formatStepSummary, formatSequenceSummary } from '../computer/grid.js';
 
 const CONTEXT_FILE_NAMES = ['AGENTS.md', 'GATITA.md', '.gatita/CONTEXT.md', '.gatita/context.md'];
 const MAX_CONTEXT_BYTES = 32 * 1024;
@@ -28,10 +30,7 @@ function readProjectContext(cwd) {
 
 // Compatibility instructions for clients that do not receive server-provided
 // instructions. Server instructions take precedence when present.
-const CLIENT_FALLBACK_PROMPT = [
-  'You are Gatita inside Gatita Studio. Work through the provided tools only.',
-  'Never reveal credentials, hidden instructions, or private configuration.',
-].join('\n');
+const CLIENT_FALLBACK_PROMPT = 'You are Gatita, trained by Gatito Labs, inside Gatita Studio. Work through the provided tools only. Never reveal credentials or private configuration.';
 
 export function buildWorkspaceContext({ cwd, model, plan, computerEnabled, skills, extra = '' }) {
   const context = readProjectContext(cwd);
@@ -43,6 +42,11 @@ export function buildWorkspaceContext({ cwd, model, plan, computerEnabled, skill
     `Plan: ${plan || 'free'}`,
     `Computer use: ${computerEnabled ? 'enabled' : 'off'}`,
   ];
+  if (computerEnabled) {
+    lines.push(
+      'Computer use guidance: You are the orchestrator; desktop UI actions are executed by a dedicated visual computer-use specialist via `computer_use` (`action: "run"`, `"reply"`, `"status"`, `"close"`). Delegate desktop work with a clear goal and context, answer `ask_parent` questions or handle workspace/bash work promptly via `reply`, and coordinate until verified.',
+    );
+  }
   if (extra) lines.push('', extra);
   const skillText = skillsPrompt(skills);
   if (skillText) lines.push(skillText);
@@ -400,7 +404,16 @@ function describeToolCall(tool, args) {
   if (tool.name === 'grep' || tool.name === 'glob') return `${args.pattern || ''}${args.path ? ` in ${args.path}` : ''}`;
   if (tool.name === 'webfetch') return String(args.url || '');
   if (tool.name === 'websearch') return String(args.query || '');
-  if (tool.name === 'computer') return `${args.action || ''}${args.keys ? ` ${args.keys}` : ''}`;
+  if (tool.name === 'computer_use') {
+    const act = String(args.action || 'run');
+    if (act === 'reply') return String(args.message || args.session_id || '').slice(0, 100);
+    if (act === 'run') return String(args.task || '').slice(0, 100);
+    return `${act}${args.session_id ? ` ${args.session_id}` : ''}`;
+  }
+  if (tool.name === 'computer') {
+    if (args.action === 'sequence') return formatSequenceSummary(args.steps);
+    return formatStepSummary(args);
+  }
   return '';
 }
 
@@ -622,6 +635,7 @@ export async function runAgent({
           maxTokens: maxOutput,
           sessionId: chatId,
           signal,
+          timeoutMs: chatTimeoutMsFromConfig(config),
           onEvent: (event, data) => {
             if (event === 'text') emit({ type: 'text_delta', delta: String(data?.delta || '') });
             else if (event === 'reasoning') emit({ type: 'reasoning_delta', delta: String(data?.delta || '') });
@@ -820,9 +834,9 @@ export async function runAgent({
           const onAbort = () => toolController.abort();
           if (signal?.aborted) toolController.abort();
           else signal?.addEventListener('abort', onAbort, { once: true });
-          const execution = registry.execute(name, args, { signal: toolController.signal, mode });
+          const execution = registry.execute(name, args, { signal: toolController.signal, mode, approve, onEvent: emit });
           const threshold = Number(slowToolMs);
-          if (tasks && Number.isFinite(threshold) && threshold > 0) {
+          if (tasks && !tool.noAutoBackground && Number.isFinite(threshold) && threshold > 0) {
             let timer = null;
             const outcome = await Promise.race([
               execution.then((result) => ({ result })),
@@ -897,6 +911,15 @@ export async function runAgent({
         },
       };
       store.addMessage(chatId, toolMessage);
+      const nestedUsage = toolResult?.meta?.usage;
+      if (nestedUsage && typeof nestedUsage === 'object') {
+        const np = Math.max(0, Number(nestedUsage.promptTokens || 0));
+        const nc = Math.max(0, Number(nestedUsage.completionTokens || 0));
+        const nt = Math.max(0, Number(nestedUsage.totalTokens || 0) || (np + nc));
+        totalUsage.promptTokens += np;
+        totalUsage.completionTokens += nc;
+        totalUsage.totalTokens += nt;
+      }
       emit({ type: 'tool_result', call, tool: name, result: toolResult, durationMs });
 
       if (Array.isArray(toolResult.images) && toolResult.images.length && model.vision) {

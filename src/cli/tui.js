@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadConfig, saveConfig } from './config.js';
+import { loadConfig, saveConfig, CHAT_TIMEOUT_OPTIONS, normalizeChatTimeoutSec, formatChatTimeout, chatTimeoutMsFromConfig } from './config.js';
 import { saveStoredAuth } from './authStore.js';
 import { createApiClient, ApiError } from './api.js';
 import { openLocalStore } from './store.js';
@@ -325,6 +325,7 @@ export class App {
       store: this.store,
       chatId: this.chat?.id || null,
       computer: this.computer,
+      getApi: () => this.client,
       skills: this.skills,
       mcp: this.mcp,
       askManager: {
@@ -1829,7 +1830,7 @@ export class App {
           let nextClient;
           let payload;
           if (data.mode === 'token') {
-            nextClient = createApiClient({ serverUrl: this.config.serverUrl, token: data.token });
+            nextClient = createApiClient({ serverUrl: this.config.serverUrl, token: data.token, chatTimeoutMs: chatTimeoutMsFromConfig(this.config) });
             const me = await nextClient.me({ timeoutMs: 15_000, signal });
             payload = { ...me, token: data.token, expiresAt: null };
             saveStoredAuth(this.config.serverUrl, {
@@ -1840,7 +1841,7 @@ export class App {
               plan: me?.plan?.id || me?.user?.plan || 'free',
             });
           } else {
-            nextClient = createApiClient({ serverUrl: this.config.serverUrl, token: '' });
+            nextClient = createApiClient({ serverUrl: this.config.serverUrl, token: '', chatTimeoutMs: chatTimeoutMsFromConfig(this.config) });
             payload = await nextClient.login(data.email, data.password, { signal });
             saveStoredAuth(this.config.serverUrl, {
               token: payload.token,
@@ -2363,6 +2364,22 @@ export class App {
     this.setFlash(`Sounds ${next ? 'on' : 'off'}.`, 'success');
   }
 
+  setChatTimeout(value) {
+    const next = normalizeChatTimeoutSec(value);
+    this.config.chatTimeoutSec = next;
+    saveConfig(this.config);
+    this.client?.setChatTimeoutMs?.(chatTimeoutMsFromConfig(this.config));
+    this.requestRender();
+    this.setFlash(`Gatita timeout: ${formatChatTimeout(next)}.`, 'success');
+  }
+
+  cycleChatTimeout() {
+    const current = normalizeChatTimeoutSec(this.config.chatTimeoutSec);
+    const index = CHAT_TIMEOUT_OPTIONS.indexOf(current);
+    const next = CHAT_TIMEOUT_OPTIONS[(index + 1) % CHAT_TIMEOUT_OPTIONS.length];
+    this.setChatTimeout(next);
+  }
+
   settingsEntries() {
     const onOff = (value) => (value ? 'on' : 'off');
     return [
@@ -2371,6 +2388,7 @@ export class App {
       { key: 'work', label: 'work details', value: onOff(this.showWork), toggle: () => this.toggleWork() },
       { key: 'sound', label: 'sounds', value: onOff(this.config.sounds !== false), toggle: () => this.toggleSound() },
       { key: 'animations', label: 'animations', value: onOff(this.config.animations !== false), toggle: () => this.toggleAnimations() },
+      { key: 'timeout', label: 'gatita timeout', value: formatChatTimeout(this.config.chatTimeoutSec), detail: '60s · 180s · 240s · unlimited', toggle: () => this.cycleChatTimeout() },
       { key: 'theme', label: 'theme', value: this.config.theme || 'dark', detail: THEME_LABELS[this.config.theme || 'dark'] || '', toggle: () => this.toggleTheme() },
       { key: 'permissions', label: 'tool approvals', value: 'open', toggle: () => this.openDialog({ type: 'permissions', index: 0 }) },
       { key: 'account', label: 'switch account', value: this.me?.user?.email || 'sign in', toggle: () => this.openLoginDialog() },

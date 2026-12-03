@@ -2,6 +2,33 @@ import { DEFAULT_SERVER_URL } from '../shared/protocol.js';
 import { parseBoolean } from '../shared/util.js';
 import { filePaths, readJsonFile, writeJsonFile } from './paths.js';
 
+export const CHAT_TIMEOUT_OPTIONS = Object.freeze([60, 180, 240, 0]);
+
+export function normalizeChatTimeoutSec(value) {
+  if (value === 0 || value === '0' || value === null || value === Infinity) return 0;
+  if (typeof value === 'string') {
+    const clean = value.trim().toLowerCase();
+    if (clean === 'unlimited' || clean === 'none' || clean === 'off' || clean === 'inf' || clean === 'infinite') return 0;
+    const stripped = clean.endsWith('s') ? clean.slice(0, -1) : clean;
+    const parsed = Number(stripped);
+    if (CHAT_TIMEOUT_OPTIONS.includes(parsed)) return parsed;
+    return 180;
+  }
+  const num = Number(value);
+  if (CHAT_TIMEOUT_OPTIONS.includes(num)) return num;
+  return 180;
+}
+
+export function formatChatTimeout(value) {
+  const sec = normalizeChatTimeoutSec(value);
+  return sec === 0 ? 'unlimited' : `${sec}s`;
+}
+
+export function chatTimeoutMsFromConfig(config) {
+  const sec = normalizeChatTimeoutSec(config?.chatTimeoutSec);
+  return sec === 0 ? 0 : sec * 1000;
+}
+
 export const CONFIG_DEFAULTS = {
   serverUrl: DEFAULT_SERVER_URL,
   defaultModel: 'gatita-fast',
@@ -25,6 +52,8 @@ export const CONFIG_DEFAULTS = {
   },
   computerUse: false,
   maxSteps: 40,
+  // Default Gatita response timeout in seconds (60, 180, 240, or 0 for unlimited).
+  chatTimeoutSec: 180,
   // 0 lets shell tools run until they finish or the user stops them.
   shellTimeoutMs: 0,
   mcp: {},
@@ -52,6 +81,7 @@ export function loadConfig() {
   const config = mergeDeep(CONFIG_DEFAULTS, file || {});
   if (process.env.GATITA_STUDIO_MODEL) config.defaultModel = String(process.env.GATITA_STUDIO_MODEL).trim();
   if (process.env.GATITA_NO_ANIMATION) config.animations = !parseBoolean(process.env.GATITA_NO_ANIMATION, false);
+  config.chatTimeoutSec = normalizeChatTimeoutSec(config.chatTimeoutSec);
   // The endpoint is part of the product, not a preference. Ignore old config
   // files and environment variables that tried to point somewhere else.
   config.serverUrl = DEFAULT_SERVER_URL;

@@ -6,7 +6,7 @@ import { createPlanTool } from './plan.js';
 import { createGoalTool } from './goal.js';
 import { createTaskTools } from './tasks.js';
 import { createWebfetchTool, createWebsearchTool } from './web.js';
-import { createComputerTool } from '../computer/index.js';
+import { createComputerTool, createComputerAgentManager, createComputerOrchestratorTool } from '../computer/index.js';
 import { createSkillTool } from '../skills/index.js';
 import { createAskTool, createAskStatusTool } from './ask.js';
 import { createPluginToolWrappers, runHook } from '../plugins/index.js';
@@ -84,6 +84,8 @@ export function toolNeedsApproval(tool, config, args) {
   if (group === 'edit') return config.autoApprove?.edit !== true;
   if (group === 'write') return config.autoApprove?.write !== true;
   if (group === 'shell') return config.autoApprove?.shell !== true;
+  // Individual desktop actions inside computer_use are approval-gated separately.
+  if (tool?.name === 'computer_use') return false;
   if (group === 'computer') return config.autoApprove?.computer !== true;
   if (group === 'mcp') return config.autoApprove?.mcp !== true;
   if (group === 'plugin') return config.autoApprove?.plugin === true;
@@ -97,6 +99,12 @@ export function summarizeToolCall(tool, args) {
   if (tool.name === 'grep' || tool.name === 'glob') return `${value.pattern || ''}${value.path ? ` in ${value.path}` : ''}`;
   if (tool.name === 'webfetch') return String(value.url || '');
   if (tool.name === 'websearch') return String(value.query || '');
+  if (tool.name === 'computer_use') {
+    const act = String(value.action || 'run');
+    if (act === 'reply') return truncate(`reply: ${value.message || value.session_id || ''}`, 100);
+    if (act === 'run') return truncate(value.task || 'run desktop task', 100);
+    return `${act}${value.session_id ? ` ${value.session_id}` : ''}`;
+  }
   if (tool.name === 'computer') return `${value.action || ''}${value.keys ? ` ${value.keys}` : ''}${value.text ? ` ${truncate(value.text, 40)}` : ''}`;
   if (tool.name === 'todo') return Array.isArray(value.todos) ? `${value.todos.length} tasks` : 'read list';
   try {
@@ -112,6 +120,9 @@ export function createToolRegistry({
   store = null,
   chatId = null,
   computer = null,
+  computerAgent = null,
+  api = null,
+  getApi = null,
   skills = [],
   mcp = null,
   askManager = null,
@@ -135,7 +146,14 @@ export function createToolRegistry({
     createTodoTool({ ctx }),
     createSkillTool({ skills }),
   ].filter(Boolean);
-  if (computer) tools.push(createComputerTool({ computer }));
+  if (computer) {
+    if (computerAgent || api || getApi) {
+      const manager = computerAgent || createComputerAgentManager({ computer, config, api, getApi });
+      tools.push(createComputerOrchestratorTool({ manager }));
+    } else {
+      tools.push(createComputerTool({ computer }));
+    }
+  }
   if (askManager) tools.push(createAskTool({ askManager }), createAskStatusTool({ askManager }));
   if (mcp) tools.push(createMcpTool({ manager: mcp }));
 
@@ -217,7 +235,7 @@ export function createToolRegistry({
         }
       }
     },
-    async execute(name, args, { signal, mode } = {}) {
+    async execute(name, args, { signal, mode, approve, onEvent } = {}) {
       const tool = byName.get(name);
       if (!tool) {
         return { ok: false, output: `Unknown tool: ${name}`, isError: true, tool: name };
@@ -244,7 +262,7 @@ export function createToolRegistry({
             tool: name,
           };
         }
-        const result = await tool.execute(payload?.args || args || {}, { signal, ...ctx });
+        const result = await tool.execute(payload?.args || args || {}, { signal, mode, approve, onEvent, ...ctx });
         let normalized = result;
         if (typeof normalized === 'string') normalized = { output: normalized };
         normalized = await runHook(hooks, 'afterTool', normalized || {});

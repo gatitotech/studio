@@ -26,6 +26,12 @@ It reads your codebase, edits files, runs shell commands, searches the web, conn
 
 ---
 
+## Desktop App
+
+Prefer a standalone desktop app outside the terminal? Download **Gatita Studio Desktop** for **Windows (x64)**, **macOS (Apple Silicon & Intel)**, or **Linux (.AppImage & .deb)** from [GitHub Releases](https://github.com/gatitotech/studio-desktop/releases/latest) or the [Gatita Studio download page](https://gatita.tech/studio). It shares your CLI login, SQLite chats, skills, plugins, and MCP servers.
+
+---
+
 ## Install in 30 seconds
 
 You just need **Node.js 24+** and a terminal with color support (true color looks best).
@@ -116,7 +122,7 @@ She'll keep iterating across edits and test runs until the goal is done or she g
 - **Big pastes stay tidy**: Paste a 200-line error log and the composer folds it into a single compact chip while still sending the full text.
 - **MCP servers**: Run `gst mcp discover` (or `/mcp discover`) to probe `localhost` for running MCP servers, add your own with `gst mcp add`, or literally ask Gatita *"find my local MCP servers and connect them."*
 - **Skills**: Drop a `SKILL.md` in `~/.gatita-studio/skills/<name>/` (an `example` skill is already there to copy) or `<project>/.gatita/skills/<name>/`. Mention `@deploy` or `@review` in any prompt and Gatita loads those instructions before starting.
-- **Optional desktop control (Windows)**: Run `/computer on` when you want approval-gated screenshot, click, type, and scroll actions for testing desktop UIs.
+- **Optional desktop control (Windows, macOS, Linux)**: Run `/computer on` when you want approval-gated screenshot, click, type, and scroll actions with high-res 0–1000 precision rulers and zoom regions.
 
 ---
 
