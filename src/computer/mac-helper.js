@@ -379,9 +379,13 @@ function invokeScreenshot(shot) {
       }
     }
 
-    if (showCursor && cursorPos.x >= bounds.left && cursorPos.x < bounds.left + bounds.width && cursorPos.y >= bounds.top && cursorPos.y < bounds.top + bounds.height) {
-      const sx = ((cursorPos.x - bounds.left) / bounds.width) * targetW;
-      const sy = ((cursorPos.y - bounds.top) / bounds.height) * targetH;
+    const displayCursor = (shot.virtualCursor && shot.virtualCursor.x != null && shot.virtualCursor.y != null)
+      ? { x: Number(shot.virtualCursor.x), y: Number(shot.virtualCursor.y) }
+      : cursorPos;
+
+    if (showCursor && displayCursor.x >= bounds.left && displayCursor.x < bounds.left + bounds.width && displayCursor.y >= bounds.top && displayCursor.y < bounds.top + bounds.height) {
+      const sx = ((displayCursor.x - bounds.left) / bounds.width) * targetW;
+      const sy = ((displayCursor.y - bounds.top) / bounds.height) * targetH;
       strokeCircle(sx, sy, 9, 4, makeColor(0, 0, 0, 0.85), targetH);
       strokeCircle(sx, sy, 9, 2, makeColor(255, 102, 0, 0.96), targetH);
     }
@@ -466,6 +470,110 @@ function cgButtonCode(button) {
   return $.kCGMouseButtonLeft;
 }
 
+function restoreCursor(saved) {
+  if (!saved || saved.x == null || saved.y == null) return;
+  try {
+    $.CGWarpMouseCursorPosition($.CGPointMake(saved.x, saved.y));
+    $.CGAssociateMouseAndMouseCursorPosition(true);
+  } catch {
+    // Ignore cursor restore errors.
+  }
+}
+
+function withPreservedCursor(preserve, fn) {
+  const saved = preserve ? getCursorPosition() : null;
+  try {
+    return fn();
+  } finally {
+    if (saved) {
+      sleepMs(12);
+      restoreCursor(saved);
+    }
+  }
+}
+
+function listApps() {
+  const ws = $.NSWorkspace.sharedWorkspace;
+  const apps = ws.runningApplications;
+  const count = apps ? Number(apps.count) : 0;
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const a = apps.objectAtIndex(i);
+    if (Number(a.activationPolicy) !== 0) continue;
+    const name = ObjC.unwrap(a.localizedName) || '';
+    if (!name) continue;
+    out.push({
+      name,
+      pid: Number(a.processIdentifier),
+      active: Boolean(a.isActive),
+    });
+  }
+  return out;
+}
+
+function findRunningApp(appName) {
+  const query = String(appName || '').trim().toLowerCase();
+  if (!query) return null;
+  const ws = $.NSWorkspace.sharedWorkspace;
+  const apps = ws.runningApplications;
+  const count = apps ? Number(apps.count) : 0;
+  let partial = null;
+  for (let i = 0; i < count; i += 1) {
+    const a = apps.objectAtIndex(i);
+    if (Number(a.activationPolicy) !== 0) continue;
+    const name = String(ObjC.unwrap(a.localizedName) || '');
+    const lower = name.toLowerCase();
+    if (lower === query) return { appObj: a, name, pid: Number(a.processIdentifier) };
+    if (!partial && (lower.includes(query) || query.includes(lower))) {
+      partial = { appObj: a, name, pid: Number(a.processIdentifier) };
+    }
+  }
+  return partial;
+}
+
+function focusApp(appName, launch = false) {
+  const target = String(appName || '').trim();
+  if (!target) throw new Error('focus_app requires an app name.');
+  let found = findRunningApp(target);
+  if (!found && launch) {
+    runShell('/usr/bin/open', ['-a', target]);
+    sleepMs(450);
+    found = findRunningApp(target);
+  }
+  if (!found) {
+    if (!launch) {
+      // Fallback: try opening by application name cleanly
+      try {
+        runShell('/usr/bin/open', ['-a', target]);
+        sleepMs(350);
+        found = findRunningApp(target);
+      } catch {
+        // Fall through to error below.
+      }
+    }
+    if (!found) throw new Error(`Application not found: ${target}`);
+  }
+  found.appObj.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
+  sleepMs(80);
+  return { ok: true, app: found.name, pid: found.pid };
+}
+
+function openApp(appName, url) {
+  const name = String(appName || '').trim();
+  const targetUrl = String(url || '').trim();
+  if (!name && !targetUrl) throw new Error('open_app requires app or url.');
+  if (name && targetUrl) {
+    runShell('/usr/bin/open', ['-a', name, targetUrl]);
+  } else if (name) {
+    runShell('/usr/bin/open', ['-a', name]);
+  } else {
+    runShell('/usr/bin/open', [targetUrl]);
+  }
+  sleepMs(350);
+  const found = name ? findRunningApp(name) : null;
+  return { ok: true, app: found ? found.name : (name || targetUrl), ...(found ? { pid: found.pid } : {}) };
+}
+
 function moveMouse(x, y) {
   ensureAccessibility();
   const ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
@@ -480,57 +588,139 @@ function mouseButton(button, down, clickState = 1, x = null, y = null) {
   $.CGEventPost($.kCGHIDEventTap, ev);
 }
 
-function clickMouse(button, count, x = null, y = null) {
+function clickMouse(button, count, x = null, y = null, preserveCursor = false) {
   ensureAccessibility();
   const times = Math.max(1, Math.min(3, Math.trunc(Number(count) || 1)));
-  if (x != null && y != null) {
-    moveMouse(x, y);
-    sleepMs(45);
-  }
-  const pos = (x != null && y != null) ? { x, y } : getCursorPosition();
-  for (let i = 1; i <= times; i += 1) {
-    mouseButton(button, true, i, pos.x, pos.y);
-    sleepMs(28);
-    mouseButton(button, false, i, pos.x, pos.y);
-    if (i < times) sleepMs(45);
-  }
+  return withPreservedCursor(preserveCursor, () => {
+    if (x != null && y != null) {
+      moveMouse(x, y);
+      sleepMs(35);
+    }
+    const pos = (x != null && y != null) ? { x, y } : getCursorPosition();
+    for (let i = 1; i <= times; i += 1) {
+      mouseButton(button, true, i, pos.x, pos.y);
+      sleepMs(28);
+      mouseButton(button, false, i, pos.x, pos.y);
+      if (i < times) sleepMs(45);
+    }
+    return pos;
+  });
 }
 
-function dragMouse(fromX, fromY, toX, toY, durationMs) {
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function dragMouse(fromX, fromY, toX, toY, durationMs, button = 'left', preserveCursor = false) {
   ensureAccessibility();
-  moveMouse(fromX, fromY);
-  sleepMs(50);
-  const downEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, $.CGPointMake(fromX, fromY), $.kCGMouseButtonLeft);
-  $.CGEventPost($.kCGHIDEventTap, downEv);
-  sleepMs(50);
+  return withPreservedCursor(preserveCursor, () => {
+    const downType = mouseEventType(button, 'down');
+    const dragType = mouseEventType(button, 'drag');
+    const upType = mouseEventType(button, 'up');
+    const btnCode = cgButtonCode(button);
 
-  const dur = Math.max(80, Math.min(3000, Number(durationMs) || 320));
-  const steps = Math.max(10, Math.min(60, Math.trunc(dur / 15)));
-  const stepSleep = Math.max(5, Math.trunc(dur / steps));
-  for (let i = 1; i <= steps; i += 1) {
-    const x = Math.round(fromX + ((toX - fromX) * i) / steps);
-    const y = Math.round(fromY + ((toY - fromY) * i) / steps);
-    const dragEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDragged, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
-    $.CGEventPost($.kCGHIDEventTap, dragEv);
-    sleepMs(stepSleep);
-  }
-  sleepMs(50);
-  const upEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, $.CGPointMake(toX, toY), $.kCGMouseButtonLeft);
-  $.CGEventPost($.kCGHIDEventTap, upEv);
+    moveMouse(fromX, fromY);
+    sleepMs(40);
+    const downEv = $.CGEventCreateMouseEvent(null, downType, $.CGPointMake(fromX, fromY), btnCode);
+    $.CGEventPost($.kCGHIDEventTap, downEv);
+    sleepMs(40);
+
+    const dur = Math.max(80, Math.min(3000, Number(durationMs) || 320));
+    const steps = Math.max(12, Math.min(72, Math.trunc(dur / 14)));
+    const stepSleep = Math.max(5, Math.trunc(dur / steps));
+    for (let i = 1; i <= steps; i += 1) {
+      const k = easeInOutCubic(i / steps);
+      const x = Math.round(fromX + (toX - fromX) * k);
+      const y = Math.round(fromY + (toY - fromY) * k);
+      const dragEv = $.CGEventCreateMouseEvent(null, dragType, $.CGPointMake(x, y), btnCode);
+      $.CGEventPost($.kCGHIDEventTap, dragEv);
+      sleepMs(stepSleep);
+    }
+    sleepMs(40);
+    const upEv = $.CGEventCreateMouseEvent(null, upType, $.CGPointMake(toX, toY), btnCode);
+    $.CGEventPost($.kCGHIDEventTap, upEv);
+  });
 }
 
-function scrollWheel(clicks, horizontal) {
+function runGesture(points, durationMs, button = 'left', holdButton = true, preserveCursor = false) {
+  ensureAccessibility();
+  const list = Array.isArray(points) ? points : [];
+  if (list.length < 2) throw new Error('gesture requires at least 2 points.');
+  return withPreservedCursor(preserveCursor, () => {
+    const btnCode = cgButtonCode(button);
+    const downType = mouseEventType(button, 'down');
+    const moveType = holdButton ? mouseEventType(button, 'drag') : $.kCGEventMouseMoved;
+    const upType = mouseEventType(button, 'up');
+
+    const start = list[0];
+    moveMouse(start.x, start.y);
+    sleepMs(35);
+    if (holdButton) {
+      const downEv = $.CGEventCreateMouseEvent(null, downType, $.CGPointMake(start.x, start.y), btnCode);
+      $.CGEventPost($.kCGHIDEventTap, downEv);
+      sleepMs(35);
+    }
+
+    const segLengths = [];
+    let totalLen = 0;
+    for (let i = 1; i < list.length; i += 1) {
+      const d = Math.hypot(list[i].x - list[i - 1].x, list[i].y - list[i - 1].y);
+      segLengths.push(Math.max(1, d));
+      totalLen += Math.max(1, d);
+    }
+
+    const dur = Math.max(80, Math.min(4000, Number(durationMs) || 420));
+    const totalSamples = Math.max(list.length, Math.min(90, Math.trunc(dur / 12)));
+    const stepSleep = Math.max(5, Math.trunc(dur / totalSamples));
+
+    for (let s = 1; s <= totalSamples; s += 1) {
+      const progress = easeInOutCubic(s / totalSamples) * totalLen;
+      let accum = 0;
+      let segIdx = segLengths.length - 1;
+      for (let j = 0; j < segLengths.length; j += 1) {
+        if (accum + segLengths[j] >= progress) {
+          segIdx = j;
+          break;
+        }
+        accum += segLengths[j];
+      }
+      const localT = Math.min(1, Math.max(0, (progress - accum) / segLengths[segIdx]));
+      const p0 = list[segIdx];
+      const p1 = list[segIdx + 1];
+      const x = Math.round(p0.x + (p1.x - p0.x) * localT);
+      const y = Math.round(p0.y + (p1.y - p0.y) * localT);
+      const ev = $.CGEventCreateMouseEvent(null, moveType, $.CGPointMake(x, y), btnCode);
+      $.CGEventPost($.kCGHIDEventTap, ev);
+      sleepMs(stepSleep);
+    }
+
+    const end = list[list.length - 1];
+    if (holdButton) {
+      sleepMs(30);
+      const upEv = $.CGEventCreateMouseEvent(null, upType, $.CGPointMake(end.x, end.y), btnCode);
+      $.CGEventPost($.kCGHIDEventTap, upEv);
+    }
+  });
+}
+
+function scrollWheel(clicks, horizontal, x = null, y = null, preserveCursor = false) {
   ensureAccessibility();
   const c = Math.trunc(Number(clicks) || 0);
   if (!c) return;
-  let ev;
-  if (horizontal) {
-    ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, 0);
-    $.CGEventSetIntegerValueField(ev, $.kCGScrollWheelEventDeltaAxis2, c);
-  } else {
-    ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, c);
-  }
-  $.CGEventPost($.kCGHIDEventTap, ev);
+  withPreservedCursor(preserveCursor, () => {
+    if (x != null && y != null) {
+      moveMouse(x, y);
+      sleepMs(30);
+    }
+    let ev;
+    if (horizontal) {
+      ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, 0);
+      $.CGEventSetIntegerValueField(ev, $.kCGScrollWheelEventDeltaAxis2, c);
+    } else {
+      ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, c);
+    }
+    $.CGEventPost($.kCGHIDEventTap, ev);
+  });
 }
 
 const MAC_KEYCODES = {
@@ -668,7 +858,13 @@ function runSingleStep(step) {
     case 'click': {
       const btn = step.button ? String(step.button) : 'left';
       const cnt = step.count != null ? Number(step.count) : (step.doubleClick ? 2 : 1);
-      clickMouse(btn, cnt, step.x != null ? Number(step.x) : null, step.y != null ? Number(step.y) : null);
+      clickMouse(
+        btn,
+        cnt,
+        step.x != null ? Number(step.x) : null,
+        step.y != null ? Number(step.y) : null,
+        Boolean(step.preserveCursor),
+      );
       break;
     }
     case 'mouse_down':
@@ -686,14 +882,33 @@ function runSingleStep(step) {
       mouseButton(step.button || 'left', false);
       break;
     case 'drag':
-      dragMouse(Number(step.fromX), Number(step.fromY), Number(step.toX), Number(step.toY), step.durationMs);
+      dragMouse(
+        Number(step.fromX),
+        Number(step.fromY),
+        Number(step.toX),
+        Number(step.toY),
+        step.durationMs,
+        step.button || 'left',
+        Boolean(step.preserveCursor),
+      );
+      break;
+    case 'gesture':
+      runGesture(
+        step.points,
+        step.durationMs,
+        step.button || 'left',
+        step.holdButton !== false,
+        Boolean(step.preserveCursor),
+      );
       break;
     case 'scroll':
-      if (step.x != null && step.y != null) {
-        moveMouse(Number(step.x), Number(step.y));
-        sleepMs(40);
-      }
-      scrollWheel(step.clicks, Boolean(step.horizontal));
+      scrollWheel(
+        step.clicks,
+        Boolean(step.horizontal),
+        step.x != null ? Number(step.x) : null,
+        step.y != null ? Number(step.y) : null,
+        Boolean(step.preserveCursor),
+      );
       break;
     case 'type':
       typeText(step.text, step.charDelayMs);
@@ -741,6 +956,12 @@ function run(argv) {
       }
       case 'screenshot':
         return JSON.stringify(invokeScreenshot(json));
+      case 'list_apps':
+        return JSON.stringify({ ok: true, apps: listApps() });
+      case 'focus_app':
+        return JSON.stringify(focusApp(json.app, Boolean(json.launch)));
+      case 'open_app':
+        return JSON.stringify(openApp(json.app, json.url));
       case 'move':
         moveMouse(Math.round(Number(json.x)), Math.round(Number(json.y)));
         return JSON.stringify({ ok: true, x: Math.round(Number(json.x)), y: Math.round(Number(json.y)) });
@@ -748,16 +969,23 @@ function run(argv) {
         const button = json.button ? String(json.button) : 'left';
         const count = json.count != null ? Math.trunc(Number(json.count)) : (json.doubleClick ? 2 : 1);
         const hasXY = json.x != null && json.y != null;
-        clickMouse(button, count, hasXY ? Math.round(Number(json.x)) : null, hasXY ? Math.round(Number(json.y)) : null);
-        const pos = getCursorPosition();
-        return JSON.stringify({ ok: true, button, count, x: pos.x, y: pos.y });
+        const clickedPos = clickMouse(
+          button,
+          count,
+          hasXY ? Math.round(Number(json.x)) : null,
+          hasXY ? Math.round(Number(json.y)) : null,
+          Boolean(json.preserveCursor),
+        );
+        return JSON.stringify({ ok: true, button, count, x: clickedPos.x, y: clickedPos.y });
       }
       case 'scroll': {
-        if (json.x != null && json.y != null) {
-          moveMouse(Math.round(Number(json.x)), Math.round(Number(json.y)));
-          sleepMs(40);
-        }
-        scrollWheel(json.clicks, Boolean(json.horizontal));
+        scrollWheel(
+          json.clicks,
+          Boolean(json.horizontal),
+          json.x != null ? Math.round(Number(json.x)) : null,
+          json.y != null ? Math.round(Number(json.y)) : null,
+          Boolean(json.preserveCursor),
+        );
         return JSON.stringify({ ok: true, clicks: Math.trunc(Number(json.clicks)), horizontal: Boolean(json.horizontal) });
       }
       case 'type':
@@ -773,6 +1001,8 @@ function run(argv) {
           Math.round(Number(json.toX)),
           Math.round(Number(json.toY)),
           json.durationMs,
+          json.button ? String(json.button) : 'left',
+          Boolean(json.preserveCursor),
         );
         return JSON.stringify({
           ok: true,
@@ -781,6 +1011,20 @@ function run(argv) {
           toX: Math.round(Number(json.toX)),
           toY: Math.round(Number(json.toY)),
         });
+      case 'gesture': {
+        const pts = (Array.isArray(json.points) ? json.points : []).map((p) => ({
+          x: Math.round(Number(p.x)),
+          y: Math.round(Number(p.y)),
+        }));
+        runGesture(
+          pts,
+          json.durationMs,
+          json.button ? String(json.button) : 'left',
+          json.holdButton !== false,
+          Boolean(json.preserveCursor),
+        );
+        return JSON.stringify({ ok: true, points: pts.length });
+      }
       case 'wait': {
         const ms = Math.max(10, Math.min(15000, Math.round(Number(json.ms) || 0)));
         sleepMs(ms);

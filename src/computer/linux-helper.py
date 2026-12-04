@@ -79,6 +79,14 @@ def run_cmd(cmd, timeout=10):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def check_cmd(cmd, timeout=10):
+    rc, out, err = run_cmd(cmd, timeout=timeout)
+    if rc != 0:
+        msg = (err or out or '').strip()
+        raise RuntimeError(msg or f"{cmd[0]} failed with exit status {rc}")
+    return out
+
+
 def query_monitors():
     sess = session_type()
     monitors = []
@@ -183,6 +191,14 @@ def query_monitors():
 
 
 def query_cursor():
+    if session_type() == 'wayland' and shutil.which('hyprctl'):
+        rc, out, _ = run_cmd(['hyprctl', 'cursorpos', '-j'])
+        if rc == 0:
+            try:
+                pos = json.loads(out)
+                return int(pos.get('x', 0)), int(pos.get('y', 0))
+            except Exception:
+                pass
     if shutil.which('xdotool'):
         rc, out, _ = run_cmd(['xdotool', 'getmouselocation', '--shell'])
         if rc == 0:
@@ -194,6 +210,16 @@ def query_cursor():
 
 
 def query_active_window():
+    if session_type() == 'wayland' and shutil.which('hyprctl'):
+        rc, out, _ = run_cmd(['hyprctl', 'activewindow', '-j'])
+        if rc == 0:
+            try:
+                win = json.loads(out)
+                title = str(win.get('title') or win.get('class') or '').strip()
+                if title:
+                    return {'title': title}
+            except Exception:
+                pass
     if shutil.which('xdotool'):
         rc, win_id, _ = run_cmd(['xdotool', 'getactivewindow'])
         if rc == 0 and win_id.strip():
@@ -609,7 +635,12 @@ def invoke_screenshot(shot):
         rows = int(shot.get('rows') or 10)
         draw_grid = shot.get('grid', True) is not False
         show_cursor = shot.get('showCursor', True) is not False
-        cursor_pos = query_cursor()
+        real_cursor = query_cursor()
+        vc = shot.get('virtualCursor')
+        if isinstance(vc, dict) and vc.get('x') is not None and vc.get('y') is not None:
+            cursor_pos = (int(vc['x']), int(vc['y']))
+        else:
+            cursor_pos = real_cursor
         last_click = shot.get('lastClick')
 
         if HAS_PIL:
@@ -710,22 +741,42 @@ def btn_num(button):
 def do_move(x, y):
     backend = require_input_backend()
     if backend == 'ydotool':
-        run_cmd(['ydotool', 'mousemove', '--absolute', '-x', str(x), '-y', str(y)])
+        check_cmd(['ydotool', 'mousemove', '--absolute', '-x', str(x), '-y', str(y)])
     else:
-        run_cmd(['xdotool', 'mousemove', '--sync', str(x), str(y)])
+        check_cmd(['xdotool', 'mousemove', '--sync', str(x), str(y)])
 
 
-def do_click(button, count, x=None, y=None):
+def restore_cursor(saved):
+    if not saved:
+        return
+    try:
+        sx, sy = int(saved[0]), int(saved[1])
+        time.sleep(0.012)
+        do_move(sx, sy)
+    except Exception:
+        pass
+
+
+def can_query_cursor():
+    return bool((session_type() == 'wayland' and shutil.which('hyprctl')) or shutil.which('xdotool'))
+
+
+def do_click(button, count, x=None, y=None, preserve_cursor=False):
     backend = require_input_backend()
-    if x is not None and y is not None:
-        do_move(x, y)
-        time.sleep(0.05)
-    times = max(1, min(3, int(count or 1)))
-    if backend == 'ydotool':
-        code = '0xC0' if button == 'left' else ('0xC1' if button == 'right' else '0xC2')
-        run_cmd(['ydotool', 'click', '--repeat', str(times), code])
-    else:
-        run_cmd(['xdotool', 'click', '--repeat', str(times), '--delay', '55', btn_num(button)])
+    saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
+    try:
+        if x is not None and y is not None:
+            do_move(x, y)
+            time.sleep(0.045)
+        times = max(1, min(3, int(count or 1)))
+        if backend == 'ydotool':
+            code = '0xC0' if button == 'left' else ('0xC1' if button == 'right' else '0xC2')
+            check_cmd(['ydotool', 'click', '--repeat', str(times), code])
+        else:
+            check_cmd(['xdotool', 'click', '--repeat', str(times), '--delay', '55', btn_num(button)])
+    finally:
+        if saved is not None:
+            restore_cursor(saved)
 
 
 def do_mouse_button(button, down, x=None, y=None):
@@ -735,42 +786,105 @@ def do_mouse_button(button, down, x=None, y=None):
         time.sleep(0.04)
     if backend == 'ydotool':
         code = '0x40' if (button == 'left' and down) else ('0x80' if button == 'left' else ('0x41' if down else '0x81'))
-        run_cmd(['ydotool', 'click', code])
+        check_cmd(['ydotool', 'click', code])
     else:
-        run_cmd(['xdotool', 'mousedown' if down else 'mouseup', btn_num(button)])
+        check_cmd(['xdotool', 'mousedown' if down else 'mouseup', btn_num(button)])
 
 
-def do_drag(from_x, from_y, to_x, to_y, duration_ms):
+def _ease_in_out_cubic(t):
+    return 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2.0
+
+
+def do_drag(from_x, from_y, to_x, to_y, duration_ms, button='left', preserve_cursor=False):
     require_input_backend()
-    do_move(from_x, from_y)
-    time.sleep(0.05)
-    do_mouse_button('left', True)
-    time.sleep(0.05)
-    dur = max(80, min(3000, int(duration_ms or 320)))
-    steps = max(10, min(60, dur // 15))
-    step_sleep = max(0.005, (dur / steps) / 1000.0)
-    for i in range(1, steps + 1):
-        nx = int(round(from_x + (to_x - from_x) * i / steps))
-        ny = int(round(from_y + (to_y - from_y) * i / steps))
-        do_move(nx, ny)
-        time.sleep(step_sleep)
-    time.sleep(0.05)
-    do_mouse_button('left', False)
+    saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
+    try:
+        do_move(from_x, from_y)
+        time.sleep(0.045)
+        do_mouse_button(button, True)
+        time.sleep(0.045)
+        dur = max(80, min(3000, int(duration_ms or 320)))
+        steps = max(12, min(72, dur // 14))
+        step_sleep = max(0.005, (dur / steps) / 1000.0)
+        for i in range(1, steps + 1):
+            k = _ease_in_out_cubic(i / float(steps))
+            nx = int(round(from_x + (to_x - from_x) * k))
+            ny = int(round(from_y + (to_y - from_y) * k))
+            do_move(nx, ny)
+            time.sleep(step_sleep)
+        time.sleep(0.04)
+        do_mouse_button(button, False)
+    finally:
+        if saved is not None:
+            restore_cursor(saved)
 
 
-def do_scroll(clicks, horizontal):
+def do_gesture(points, duration_ms, button='left', hold_button=True, preserve_cursor=False):
+    import math
+    if not isinstance(points, list) or len(points) < 2:
+        raise ValueError('gesture requires at least 2 points.')
+    require_input_backend()
+    saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
+    try:
+        pts = [(int(p['x']), int(p['y'])) for p in points]
+        do_move(pts[0][0], pts[0][1])
+        time.sleep(0.035)
+        if hold_button:
+            do_mouse_button(button, True)
+            time.sleep(0.035)
+        seg_lens = []
+        total_len = 0.0
+        for i in range(1, len(pts)):
+            d = max(1.0, math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+            seg_lens.append(d)
+            total_len += d
+        dur = max(80, min(4000, int(duration_ms or 420)))
+        samples = max(len(pts), min(90, dur // 12))
+        step_sleep = max(0.005, (dur / samples) / 1000.0)
+        for s in range(1, samples + 1):
+            target_dist = _ease_in_out_cubic(s / float(samples)) * total_len
+            accum = 0.0
+            seg_idx = len(seg_lens) - 1
+            for j, seg_len in enumerate(seg_lens):
+                if accum + seg_len >= target_dist:
+                    seg_idx = j
+                    break
+                accum += seg_len
+            local_t = min(1.0, max(0.0, (target_dist - accum) / seg_lens[seg_idx]))
+            p0, p1 = pts[seg_idx], pts[seg_idx + 1]
+            nx = int(round(p0[0] + (p1[0] - p0[0]) * local_t))
+            ny = int(round(p0[1] + (p1[1] - p0[1]) * local_t))
+            do_move(nx, ny)
+            time.sleep(step_sleep)
+        if hold_button:
+            time.sleep(0.03)
+            do_mouse_button(button, False)
+    finally:
+        if saved is not None:
+            restore_cursor(saved)
+
+
+def do_scroll(clicks, horizontal, x=None, y=None, preserve_cursor=False):
     backend = require_input_backend()
     c = int(clicks or 0)
     if c == 0:
         return
-    if backend == 'ydotool':
-        if horizontal:
-            run_cmd(['ydotool', 'mousemove', '--wheel', '-x', str(c), '-y', '0'])
+    saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
+    try:
+        if x is not None and y is not None:
+            do_move(int(x), int(y))
+            time.sleep(0.03)
+        if backend == 'ydotool':
+            if horizontal:
+                check_cmd(['ydotool', 'mousemove', '--wheel', '-x', str(c), '-y', '0'])
+            else:
+                check_cmd(['ydotool', 'mousemove', '--wheel', '-x', '0', '-y', str(c)])
         else:
-            run_cmd(['ydotool', 'mousemove', '--wheel', '-x', '0', '-y', str(c)])
-    else:
-        btn = ('7' if c > 0 else '6') if horizontal else ('4' if c > 0 else '5')
-        run_cmd(['xdotool', 'click', '--repeat', str(abs(c)), btn])
+            btn = ('7' if c > 0 else '6') if horizontal else ('4' if c > 0 else '5')
+            check_cmd(['xdotool', 'click', '--repeat', str(abs(c)), btn])
+    finally:
+        if saved is not None:
+            restore_cursor(saved)
 
 
 def do_type(text, char_delay_ms):
@@ -778,14 +892,14 @@ def do_type(text, char_delay_ms):
     if not s:
         return
     if session_type() == 'wayland' and shutil.which('wtype'):
-        run_cmd(['wtype', s])
+        check_cmd(['wtype', s])
         return
     backend = require_input_backend()
     delay = max(0, min(50, int(char_delay_ms if char_delay_ms is not None else 6)))
     if backend == 'ydotool':
-        run_cmd(['ydotool', 'type', '--key-delay', str(delay), '--', s])
+        check_cmd(['ydotool', 'type', '--key-delay', str(delay), '--', s])
     else:
-        run_cmd(['xdotool', 'type', '--clearmodifiers', '--delay', str(delay), '--', s])
+        check_cmd(['xdotool', 'type', '--clearmodifiers', '--delay', str(delay), '--', s])
 
 
 def do_key(keys, hold_ms):
@@ -796,7 +910,90 @@ def do_key(keys, hold_ms):
     if backend == 'ydotool':
         raise RuntimeError('Key combos on Wayland require xdotool (XWayland) or wtype.')
     mapped = '+'.join(map_x11_key(p) for p in parts)
-    run_cmd(['xdotool', 'key', '--clearmodifiers', '--delay', str(max(20, min(3000, int(hold_ms or 35)))), mapped])
+    check_cmd(['xdotool', 'key', '--clearmodifiers', '--delay', str(max(20, min(3000, int(hold_ms or 35)))), mapped])
+
+
+def list_apps():
+    apps = []
+    if session_type() == 'wayland' and shutil.which('hyprctl'):
+        rc, out, _ = run_cmd(['hyprctl', 'clients', '-j'])
+        if rc == 0:
+            try:
+                clients = json.loads(out)
+                seen = set()
+                for c in clients:
+                    cls = str(c.get('class') or c.get('title') or '').strip()
+                    pid = int(c.get('pid') or 0)
+                    if not cls or (cls, pid) in seen:
+                        continue
+                    seen.add((cls, pid))
+                    apps.append({'name': cls, 'pid': pid, 'title': str(c.get('title') or cls), 'active': False})
+                return apps
+            except Exception:
+                pass
+    if shutil.which('wmctrl'):
+        rc, out, _ = run_cmd(['wmctrl', '-lp'])
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split(None, 4)
+                if len(parts) >= 5:
+                    apps.append({'name': parts[4], 'pid': int(parts[2]) if parts[2].isdigit() else 0, 'title': parts[4], 'active': False})
+            return apps
+    if shutil.which('xdotool'):
+        rc, out, _ = run_cmd(['xdotool', 'search', '--onlyvisible', '--name', '.*'])
+        if rc == 0:
+            for wid in out.splitlines()[:30]:
+                wid = wid.strip()
+                if not wid:
+                    continue
+                rc2, name, _ = run_cmd(['xdotool', 'getwindowname', wid])
+                if rc2 == 0 and name.strip():
+                    apps.append({'name': name.strip(), 'title': name.strip(), 'active': False})
+    return apps
+
+
+def focus_app(app_name, launch=False):
+    query = str(app_name or '').strip()
+    if not query:
+        raise ValueError('focus_app requires an app name.')
+    if session_type() == 'wayland' and shutil.which('hyprctl'):
+        rc, _, _ = run_cmd(['hyprctl', 'dispatch', 'focuswindow', f'class:{query}'])
+        if rc == 0:
+            return {'ok': True, 'app': query}
+    if shutil.which('wmctrl'):
+        rc, _, _ = run_cmd(['wmctrl', '-a', query])
+        if rc == 0:
+            time.sleep(0.08)
+            return {'ok': True, 'app': query}
+    if shutil.which('xdotool'):
+        rc, out, _ = run_cmd(['xdotool', 'search', '--onlyvisible', '--name', query])
+        wids = [w.strip() for w in out.splitlines() if w.strip()] if rc == 0 else []
+        if wids:
+            check_cmd(['xdotool', 'windowactivate', '--sync', wids[0]])
+            return {'ok': True, 'app': query}
+    if launch:
+        return open_app(query, '')
+    raise RuntimeError(f'Application not found: {query}')
+
+
+def open_app(app_name, url=''):
+    name = str(app_name or '').strip()
+    target_url = str(url or '').strip()
+    if not name and not target_url:
+        raise ValueError('open_app requires app or url.')
+    if name and shutil.which(name):
+        args = [name] + ([target_url] if target_url else [])
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif target_url and shutil.which('xdg-open'):
+        subprocess.Popen(['xdg-open', target_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif name and shutil.which('gtk-launch'):
+        subprocess.Popen(['gtk-launch', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif shutil.which('xdg-open'):
+        subprocess.Popen(['xdg-open', name or target_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        raise RuntimeError(f'Unable to launch application: {name or target_url}')
+    time.sleep(0.45)
+    return {'ok': True, 'app': name or target_url}
 
 
 def run_step(step):
@@ -808,18 +1005,23 @@ def run_step(step):
         do_move(int(step['x']), int(step['y']))
     elif act == 'click':
         cnt = int(step['count']) if step.get('count') is not None else (2 if step.get('doubleClick') else 1)
-        do_click(step.get('button', 'left'), cnt, step.get('x'), step.get('y'))
+        do_click(step.get('button', 'left'), cnt, step.get('x'), step.get('y'), bool(step.get('preserveCursor')))
     elif act == 'mouse_down':
         do_mouse_button(step.get('button', 'left'), True, step.get('x'), step.get('y'))
     elif act == 'mouse_up':
         do_mouse_button(step.get('button', 'left'), False, step.get('x'), step.get('y'))
     elif act == 'drag':
-        do_drag(int(step['fromX']), int(step['fromY']), int(step['toX']), int(step['toY']), step.get('durationMs'))
+        do_drag(
+            int(step['fromX']), int(step['fromY']), int(step['toX']), int(step['toY']),
+            step.get('durationMs'), step.get('button', 'left'), bool(step.get('preserveCursor')),
+        )
+    elif act == 'gesture':
+        do_gesture(
+            step.get('points'), step.get('durationMs'),
+            step.get('button', 'left'), step.get('holdButton', True) is not False, bool(step.get('preserveCursor')),
+        )
     elif act == 'scroll':
-        if step.get('x') is not None and step.get('y') is not None:
-            do_move(int(step['x']), int(step['y']))
-            time.sleep(0.04)
-        do_scroll(step.get('clicks'), bool(step.get('horizontal')))
+        do_scroll(step.get('clicks'), bool(step.get('horizontal')), step.get('x'), step.get('y'), bool(step.get('preserveCursor')))
     elif act == 'type':
         do_type(step.get('text'), step.get('charDelayMs'))
     elif act == 'key':
@@ -859,6 +1061,12 @@ def main():
             }))
         elif action == 'screenshot':
             print(json.dumps(invoke_screenshot(payload)))
+        elif action == 'list_apps':
+            print(json.dumps({'ok': True, 'apps': list_apps()}))
+        elif action == 'focus_app':
+            print(json.dumps(focus_app(payload.get('app'), bool(payload.get('launch')))))
+        elif action == 'open_app':
+            print(json.dumps(open_app(payload.get('app'), payload.get('url'))))
         elif action == 'move':
             x, y = int(payload['x']), int(payload['y'])
             do_move(x, y)
@@ -866,14 +1074,14 @@ def main():
         elif action == 'click':
             btn = str(payload.get('button') or 'left')
             cnt = int(payload['count']) if payload.get('count') is not None else (2 if payload.get('doubleClick') else 1)
-            do_click(btn, cnt, payload.get('x'), payload.get('y'))
-            cx, cy = query_cursor()
+            do_click(btn, cnt, payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')))
+            if payload.get('x') is not None and payload.get('y') is not None:
+                cx, cy = int(payload['x']), int(payload['y'])
+            else:
+                cx, cy = query_cursor()
             print(json.dumps({'ok': True, 'button': btn, 'count': cnt, 'x': cx, 'y': cy}))
         elif action == 'scroll':
-            if payload.get('x') is not None and payload.get('y') is not None:
-                do_move(int(payload['x']), int(payload['y']))
-                time.sleep(0.04)
-            do_scroll(payload.get('clicks'), bool(payload.get('horizontal')))
+            do_scroll(payload.get('clicks'), bool(payload.get('horizontal')), payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')))
             print(json.dumps({'ok': True, 'clicks': int(payload.get('clicks') or 0), 'horizontal': bool(payload.get('horizontal'))}))
         elif action == 'type':
             do_type(payload.get('text'), payload.get('charDelayMs'))
@@ -882,12 +1090,22 @@ def main():
             do_key(payload.get('keys'), payload.get('holdMs'))
             print(json.dumps({'ok': True, 'keys': str(payload.get('keys') or '')}))
         elif action == 'drag':
-            do_drag(int(payload['fromX']), int(payload['fromY']), int(payload['toX']), int(payload['toY']), payload.get('durationMs'))
+            do_drag(
+                int(payload['fromX']), int(payload['fromY']), int(payload['toX']), int(payload['toY']),
+                payload.get('durationMs'), payload.get('button', 'left'), bool(payload.get('preserveCursor')),
+            )
             print(json.dumps({
                 'ok': True,
                 'fromX': int(payload['fromX']), 'fromY': int(payload['fromY']),
                 'toX': int(payload['toX']), 'toY': int(payload['toY']),
             }))
+        elif action == 'gesture':
+            pts = payload.get('points') or []
+            do_gesture(
+                pts, payload.get('durationMs'), payload.get('button', 'left'),
+                payload.get('holdButton', True) is not False, bool(payload.get('preserveCursor')),
+            )
+            print(json.dumps({'ok': True, 'points': len(pts)}))
         elif action == 'wait':
             ms = max(10, min(15000, int(payload.get('ms') or 0)))
             time.sleep(ms / 1000.0)

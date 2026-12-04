@@ -143,6 +143,10 @@ export function parseRegionRef(region, { cols = DEFAULT_GRID_COLS, rows = DEFAUL
   return { nx0, ny0, nx1, ny1 };
 }
 
+export function isFiniteCoord(value) {
+  return value !== null && value !== undefined && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value));
+}
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
@@ -161,6 +165,12 @@ export function resolvePoint(target = {}, frame = {}) {
   let ny;
   let via;
 
+  const hasNorm = isFiniteCoord(target.nx) && isFiniteCoord(target.ny);
+  const hasPixel = isFiniteCoord(target.x) && isFiniteCoord(target.y);
+  const normIsSuspiciousZero = hasNorm && hasPixel
+    && Number(target.nx) === 0 && Number(target.ny) === 0
+    && (Number(target.x) !== 0 || Number(target.y) !== 0);
+
   if (target.cell != null && String(target.cell).trim() !== '') {
     if (width <= 0 || height <= 0) {
       throw new ToolError('computer_no_frame', 'Screen dimensions are unavailable to resolve grid cell.');
@@ -171,10 +181,7 @@ export function resolvePoint(target = {}, frame = {}) {
     rawX = Math.round(left + (nx / 1000) * width);
     rawY = Math.round(top + (ny / 1000) * height);
     via = 'cell';
-  } else if (
-    target.nx != null && target.ny != null
-    && Number.isFinite(Number(target.nx)) && Number.isFinite(Number(target.ny))
-  ) {
+  } else if (hasNorm && !normIsSuspiciousZero) {
     if (width <= 0 || height <= 0) {
       throw new ToolError('computer_no_frame', 'Screen dimensions are unavailable to resolve normalized coordinates.');
     }
@@ -183,10 +190,7 @@ export function resolvePoint(target = {}, frame = {}) {
     rawX = Math.round(left + (nx / 1000) * width);
     rawY = Math.round(top + (ny / 1000) * height);
     via = 'norm';
-  } else if (
-    target.x != null && target.y != null
-    && Number.isFinite(Number(target.x)) && Number.isFinite(Number(target.y))
-  ) {
+  } else if (hasPixel) {
     rawX = Math.round(Number(target.x));
     rawY = Math.round(Number(target.y));
     nx = width > 0 ? clamp(((rawX - left) / width) * 1000, 0, 1000) : null;
@@ -244,10 +248,10 @@ export function resolveCropPixels(regionBox, parentBounds) {
 
 function formatTargetBrief(step = {}) {
   if (step.cell) return String(step.cell);
-  if (step.nx != null && step.ny != null && Number.isFinite(Number(step.nx)) && Number.isFinite(Number(step.ny))) {
+  if (isFiniteCoord(step.nx) && isFiniteCoord(step.ny)) {
     return `${Math.round(Number(step.nx))},${Math.round(Number(step.ny))}n`;
   }
-  if (step.x != null && step.y != null && Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
+  if (isFiniteCoord(step.x) && isFiniteCoord(step.y)) {
     return `${Math.round(Number(step.x))},${Math.round(Number(step.y))}`;
   }
   return '';
@@ -258,6 +262,12 @@ export function formatStepSummary(step = {}) {
   switch (action) {
     case 'screenshot':
       return step.region ? `screenshot (${typeof step.region === 'string' ? step.region : 'region'})` : 'screenshot';
+    case 'list_apps':
+      return 'list apps';
+    case 'focus_app':
+      return `focus ${String(step.app || 'app').trim()}`;
+    case 'open_app':
+      return `open ${String(step.app || step.url || 'app').trim()}`;
     case 'click': {
       const count = Number(step.count) || (step.doubleClick ? 2 : 1);
       const kind = count === 3 ? 'triple-click' : count === 2 ? 'double-click' : (step.button && step.button !== 'left' ? `${step.button}-click` : 'click');
@@ -273,6 +283,12 @@ export function formatStepSummary(step = {}) {
       const to = formatTargetBrief({ cell: step.toCell, nx: step.toNx, ny: step.toNy, x: step.toX, y: step.toY });
       return `drag ${from || '?'} → ${to || '?'}`;
     }
+    case 'gesture': {
+      const count = Array.isArray(step.points) ? step.points.length : 0;
+      return `gesture (${count} pts)`;
+    }
+    case 'swipe':
+      return `swipe ${String(step.direction || 'up').trim()}`;
     case 'scroll': {
       const clicks = Math.trunc(Number(step.clicks) || 0);
       const dir = step.horizontal ? (clicks >= 0 ? 'right' : 'left') : (clicks >= 0 ? 'up' : 'down');

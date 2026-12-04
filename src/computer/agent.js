@@ -295,7 +295,10 @@ export function createComputerAgentManager({ computer, config, api = null, getAp
     let emptyRetries = 0;
     session.status = 'running';
 
-    while (turnSteps < limit) {
+    try {
+      computer.setActive?.(true, { sessionId: session.id, task: session.task });
+
+      while (turnSteps < limit) {
       if (signal?.aborted) {
         session.status = 'aborted';
         session.updatedAt = Date.now();
@@ -696,6 +699,9 @@ export function createComputerAgentManager({ computer, config, api = null, getAp
       images: session.lastScreenshot ? [session.lastScreenshot] : [],
       meta: { sessionId: session.id, status: session.status, steps: turnSteps, usage: turnUsage },
     };
+    } finally {
+      computer.setActive?.(false, { sessionId: session.id });
+    }
   }
 
   return {

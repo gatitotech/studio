@@ -50,6 +50,9 @@ public static class GatitaInput {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
@@ -159,6 +162,12 @@ public static class GatitaInput {
         return null;
     }
 
+    public static void FocusHandle(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
+        SetForegroundWindow(hwnd);
+    }
+
     public static void Move(int x, int y) {
         SetCursorPos(x, y);
     }
@@ -182,22 +191,91 @@ public static class GatitaInput {
         }
     }
 
+    private static double EaseInOutCubic(double t) {
+        return t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0;
+    }
+
     public static void Drag(int fromX, int fromY, int toX, int toY, int durationMs) {
-        SetCursorPos(fromX, fromY);
-        Thread.Sleep(60);
-        mouse_event(LEFTDOWN, 0, 0, 0, IntPtr.Zero);
-        Thread.Sleep(60);
-        int dur = Math.Max(80, Math.Min(3000, durationMs));
-        int steps = Math.Max(10, Math.Min(60, dur / 15));
-        int stepSleep = Math.Max(5, dur / steps);
-        for (int i = 1; i <= steps; i++) {
-            int x = fromX + (toX - fromX) * i / steps;
-            int y = fromY + (toY - fromY) * i / steps;
-            SetCursorPos(x, y);
-            Thread.Sleep(stepSleep);
+        DragSmooth(fromX, fromY, toX, toY, durationMs, "left", false);
+    }
+
+    public static void DragSmooth(int fromX, int fromY, int toX, int toY, int durationMs, string button, bool preserveCursor) {
+        var saved = Cursor.Position;
+        try {
+            SetCursorPos(fromX, fromY);
+            Thread.Sleep(45);
+            MouseButton(button, true);
+            Thread.Sleep(45);
+            int dur = Math.Max(80, Math.Min(3000, durationMs));
+            int steps = Math.Max(12, Math.Min(72, dur / 14));
+            int stepSleep = Math.Max(5, dur / steps);
+            for (int i = 1; i <= steps; i++) {
+                double k = EaseInOutCubic((double)i / steps);
+                int x = (int)Math.Round(fromX + (toX - fromX) * k);
+                int y = (int)Math.Round(fromY + (toY - fromY) * k);
+                SetCursorPos(x, y);
+                Thread.Sleep(stepSleep);
+            }
+            Thread.Sleep(40);
+            MouseButton(button, false);
+        } finally {
+            if (preserveCursor) {
+                Thread.Sleep(12);
+                SetCursorPos(saved.X, saved.Y);
+            }
         }
-        Thread.Sleep(60);
-        mouse_event(LEFTUP, 0, 0, 0, IntPtr.Zero);
+    }
+
+    public static void RunGesture(int[] xs, int[] ys, int durationMs, string button, bool holdButton, bool preserveCursor) {
+        if (xs == null || ys == null || xs.Length < 2 || xs.Length != ys.Length) {
+            throw new ArgumentException("gesture requires at least 2 matching x/y points.");
+        }
+        var saved = Cursor.Position;
+        try {
+            SetCursorPos(xs[0], ys[0]);
+            Thread.Sleep(35);
+            if (holdButton) {
+                MouseButton(button, true);
+                Thread.Sleep(35);
+            }
+            int segCount = xs.Length - 1;
+            double[] segLens = new double[segCount];
+            double totalLen = 0.0;
+            for (int i = 0; i < segCount; i++) {
+                double d = Math.Sqrt(Math.Pow(xs[i + 1] - xs[i], 2) + Math.Pow(ys[i + 1] - ys[i], 2));
+                segLens[i] = Math.Max(1.0, d);
+                totalLen += segLens[i];
+            }
+            int dur = Math.Max(80, Math.Min(4000, durationMs));
+            int samples = Math.Max(xs.Length, Math.Min(90, dur / 12));
+            int stepSleep = Math.Max(5, dur / samples);
+            for (int s = 1; s <= samples; s++) {
+                double targetDist = EaseInOutCubic((double)s / samples) * totalLen;
+                double accum = 0.0;
+                int segIdx = segCount - 1;
+                for (int j = 0; j < segCount; j++) {
+                    if (accum + segLens[j] >= targetDist) {
+                        segIdx = j;
+                        break;
+                    }
+                    accum += segLens[j];
+                }
+                double localT = Math.Min(1.0, Math.Max(0.0, (targetDist - accum) / segLens[segIdx]));
+                int x = (int)Math.Round(xs[segIdx] + (xs[segIdx + 1] - xs[segIdx]) * localT);
+                int y = (int)Math.Round(ys[segIdx] + (ys[segIdx + 1] - ys[segIdx]) * localT);
+                SetCursorPos(x, y);
+                Thread.Sleep(stepSleep);
+            }
+            if (holdButton) {
+                Thread.Sleep(30);
+                MouseButton(button, false);
+            }
+        } finally {
+            if (preserveCursor) {
+                Thread.Sleep(12);
+                SetCursorPos(saved.X, saved.Y);
+            }
+        }
     }
 
     public static void Scroll(int clicks, bool horizontal) {
@@ -664,14 +742,22 @@ function Invoke-Screenshot($shot) {
       }
     }
 
-    if ($showCursor -and $cursorPos.X -ge $bounds.Left -and $cursorPos.X -lt ($bounds.Left + $bounds.Width) -and $cursorPos.Y -ge $bounds.Top -and $cursorPos.Y -lt ($bounds.Top + $bounds.Height)) {
-      $sx = (($cursorPos.X - $bounds.Left) / [float]$bounds.Width) * $w
-      $sy = (($cursorPos.Y - $bounds.Top) / [float]$bounds.Height) * $h
-      $outerPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(220, 0, 0, 0)), 4
-      $innerPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(245, 255, 102, 0)), 2
-      $g.DrawEllipse($outerPen, [float]($sx - 9), [float]($sy - 9), 18.0, 18.0)
-      $g.DrawEllipse($innerPen, [float]($sx - 9), [float]($sy - 9), 18.0, 18.0)
-      $outerPen.Dispose(); $innerPen.Dispose()
+    if ($showCursor) {
+      $drawCurX = $cursorPos.X
+      $drawCurY = $cursorPos.Y
+      if ($shot.virtualCursor -and $null -ne $shot.virtualCursor.x -and $null -ne $shot.virtualCursor.y) {
+        $drawCurX = [int]$shot.virtualCursor.x
+        $drawCurY = [int]$shot.virtualCursor.y
+      }
+      if ($drawCurX -ge $bounds.Left -and $drawCurX -lt ($bounds.Left + $bounds.Width) -and $drawCurY -ge $bounds.Top -and $drawCurY -lt ($bounds.Top + $bounds.Height)) {
+        $sx = (($drawCurX - $bounds.Left) / [float]$bounds.Width) * $w
+        $sy = (($drawCurY - $bounds.Top) / [float]$bounds.Height) * $h
+        $outerPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(220, 0, 0, 0)), 4
+        $innerPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(245, 255, 102, 0)), 2
+        $g.DrawEllipse($outerPen, [float]($sx - 9), [float]($sy - 9), 18.0, 18.0)
+        $g.DrawEllipse($innerPen, [float]($sx - 9), [float]($sy - 9), 18.0, 18.0)
+        $outerPen.Dispose(); $innerPen.Dispose()
+      }
     }
 
     $g.Dispose()
@@ -704,6 +790,56 @@ function Invoke-Screenshot($shot) {
   return $res
 }
 
+function Get-RunningApps() {
+  $fg = [GatitaInput]::GetForegroundWindow()
+  $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and -not [string]::IsNullOrWhiteSpace($_.MainWindowTitle) }
+  $out = @()
+  foreach ($p in $procs) {
+    $out += @{
+      name = [string]$p.ProcessName
+      pid = [int]$p.Id
+      active = ($p.MainWindowHandle -eq $fg)
+      title = [string]$p.MainWindowTitle
+    }
+  }
+  return ,$out
+}
+
+function Focus-App([string]$appName, [bool]$launch) {
+  $query = ($appName ?? '').Trim()
+  if (-not $query) { throw 'focus_app requires an app name.' }
+  $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
+  $match = $procs | Where-Object { $_.ProcessName -ieq $query -or $_.MainWindowTitle -ieq $query } | Select-Object -First 1
+  if (-not $match) {
+    $match = $procs | Where-Object { $_.ProcessName -ilike "*$query*" -or $_.MainWindowTitle -ilike "*$query*" } | Select-Object -First 1
+  }
+  if (-not $match -and $launch) {
+    Start-Process -FilePath $query
+    Start-Sleep -Milliseconds 600
+    $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
+    $match = $procs | Where-Object { $_.ProcessName -ilike "*$query*" -or $_.MainWindowTitle -ilike "*$query*" } | Select-Object -First 1
+  }
+  if (-not $match) { throw "Application not found: $query" }
+  [GatitaInput]::FocusHandle($match.MainWindowHandle)
+  Start-Sleep -Milliseconds 80
+  return @{ ok = $true; app = [string]$match.ProcessName; pid = [int]$match.Id; title = [string]$match.MainWindowTitle }
+}
+
+function Open-App([string]$appName, [string]$targetUrl, $appArgs) {
+  $name = ($appName ?? '').Trim()
+  $url = ($targetUrl ?? '').Trim()
+  if (-not $name -and -not $url) { throw 'open_app requires app or url.' }
+  if ($name -and $url) {
+    Start-Process -FilePath $name -ArgumentList $url
+  } elseif ($name) {
+    Start-Process -FilePath $name
+  } else {
+    Start-Process -FilePath $url
+  }
+  Start-Sleep -Milliseconds 400
+  return @{ ok = $true; app = $(if ($name) { $name } else { $url }) }
+}
+
 function Invoke-SingleStep($step) {
   if ($null -ne $step.delayMs -and [int]$step.delayMs -gt 0) {
     Start-Sleep -Milliseconds ([Math]::Min(15000, [int]$step.delayMs))
@@ -714,13 +850,21 @@ function Invoke-SingleStep($step) {
       [GatitaInput]::Move([int]$step.x, [int]$step.y)
     }
     'click' {
-      if ($null -ne $step.x -and $null -ne $step.y) {
-        [GatitaInput]::Move([int]$step.x, [int]$step.y)
-        Start-Sleep -Milliseconds 60
+      $savedPos = [System.Windows.Forms.Cursor]::Position
+      try {
+        if ($null -ne $step.x -and $null -ne $step.y) {
+          [GatitaInput]::Move([int]$step.x, [int]$step.y)
+          Start-Sleep -Milliseconds 45
+        }
+        $btn = if ($step.button) { [string]$step.button } else { 'left' }
+        $cnt = if ($null -ne $step.count) { [int]$step.count } elseif ($step.doubleClick) { 2 } else { 1 }
+        [GatitaInput]::Click($btn, $cnt)
+      } finally {
+        if ([bool]$step.preserveCursor) {
+          Start-Sleep -Milliseconds 12
+          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+        }
       }
-      $btn = if ($step.button) { [string]$step.button } else { 'left' }
-      $cnt = if ($null -ne $step.count) { [int]$step.count } elseif ($step.doubleClick) { 2 } else { 1 }
-      [GatitaInput]::Click($btn, $cnt)
     }
     'mouse_down' {
       if ($null -ne $step.x -and $null -ne $step.y) {
@@ -740,14 +884,32 @@ function Invoke-SingleStep($step) {
     }
     'drag' {
       $dur = if ($null -ne $step.durationMs) { [int]$step.durationMs } else { 320 }
-      [GatitaInput]::Drag([int]$step.fromX, [int]$step.fromY, [int]$step.toX, [int]$step.toY, $dur)
+      $btn = if ($step.button) { [string]$step.button } else { 'left' }
+      [GatitaInput]::DragSmooth([int]$step.fromX, [int]$step.fromY, [int]$step.toX, [int]$step.toY, $dur, $btn, [bool]$step.preserveCursor)
+    }
+    'gesture' {
+      $pts = @($step.points)
+      [int[]]$xs = $pts | ForEach-Object { [int]$_.x }
+      [int[]]$ys = $pts | ForEach-Object { [int]$_.y }
+      $dur = if ($null -ne $step.durationMs) { [int]$step.durationMs } else { 420 }
+      $btn = if ($step.button) { [string]$step.button } else { 'left' }
+      $holdBtn = if ($null -ne $step.holdButton) { [bool]$step.holdButton } else { $true }
+      [GatitaInput]::RunGesture($xs, $ys, $dur, $btn, $holdBtn, [bool]$step.preserveCursor)
     }
     'scroll' {
-      if ($null -ne $step.x -and $null -ne $step.y) {
-        [GatitaInput]::Move([int]$step.x, [int]$step.y)
-        Start-Sleep -Milliseconds 40
+      $savedPos = [System.Windows.Forms.Cursor]::Position
+      try {
+        if ($null -ne $step.x -and $null -ne $step.y) {
+          [GatitaInput]::Move([int]$step.x, [int]$step.y)
+          Start-Sleep -Milliseconds 35
+        }
+        [GatitaInput]::Scroll([int]$step.clicks, [bool]$step.horizontal)
+      } finally {
+        if ([bool]$step.preserveCursor) {
+          Start-Sleep -Milliseconds 12
+          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+        }
       }
-      [GatitaInput]::Scroll([int]$step.clicks, [bool]$step.horizontal)
     }
     'type' {
       $cd = if ($null -ne $step.charDelayMs) { [int]$step.charDelayMs } else { 6 }
@@ -793,27 +955,55 @@ try {
       $res = Invoke-Screenshot $json
       Out-Json $res
     }
+    'list_apps' {
+      Out-Json @{ ok = $true; apps = (Get-RunningApps) }
+    }
+    'focus_app' {
+      Out-Json (Focus-App ([string]$json.app) ([bool]$json.launch))
+    }
+    'open_app' {
+      Out-Json (Open-App ([string]$json.app) ([string]$json.url) $json.args)
+    }
     'move' {
       [GatitaInput]::Move([int]$json.x, [int]$json.y)
       Out-Json @{ ok = $true; x = [int]$json.x; y = [int]$json.y }
     }
     'click' {
-      if ($null -ne $json.x -and $null -ne $json.y) {
-        [GatitaInput]::Move([int]$json.x, [int]$json.y)
-        Start-Sleep -Milliseconds 65
-      }
+      $savedPos = [System.Windows.Forms.Cursor]::Position
       $button = if ($json.button) { [string]$json.button } else { 'left' }
       $count = if ($null -ne $json.count) { [int]$json.count } elseif ($json.doubleClick) { 2 } else { 1 }
-      [GatitaInput]::Click($button, $count)
-      $position = [System.Windows.Forms.Cursor]::Position
-      Out-Json @{ ok = $true; button = $button; count = $count; x = $position.X; y = $position.Y }
+      $clickX = $savedPos.X
+      $clickY = $savedPos.Y
+      try {
+        if ($null -ne $json.x -and $null -ne $json.y) {
+          $clickX = [int]$json.x
+          $clickY = [int]$json.y
+          [GatitaInput]::Move($clickX, $clickY)
+          Start-Sleep -Milliseconds 45
+        }
+        [GatitaInput]::Click($button, $count)
+      } finally {
+        if ([bool]$json.preserveCursor) {
+          Start-Sleep -Milliseconds 12
+          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+        }
+      }
+      Out-Json @{ ok = $true; button = $button; count = $count; x = $clickX; y = $clickY }
     }
     'scroll' {
-      if ($null -ne $json.x -and $null -ne $json.y) {
-        [GatitaInput]::Move([int]$json.x, [int]$json.y)
-        Start-Sleep -Milliseconds 40
+      $savedPos = [System.Windows.Forms.Cursor]::Position
+      try {
+        if ($null -ne $json.x -and $null -ne $json.y) {
+          [GatitaInput]::Move([int]$json.x, [int]$json.y)
+          Start-Sleep -Milliseconds 35
+        }
+        [GatitaInput]::Scroll([int]$json.clicks, [bool]$json.horizontal)
+      } finally {
+        if ([bool]$json.preserveCursor) {
+          Start-Sleep -Milliseconds 12
+          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+        }
       }
-      [GatitaInput]::Scroll([int]$json.clicks, [bool]$json.horizontal)
       Out-Json @{ ok = $true; clicks = [int]$json.clicks; horizontal = [bool]$json.horizontal }
     }
     'type' {
@@ -828,8 +1018,19 @@ try {
     }
     'drag' {
       $dur = if ($null -ne $json.durationMs) { [int]$json.durationMs } else { 320 }
-      [GatitaInput]::Drag([int]$json.fromX, [int]$json.fromY, [int]$json.toX, [int]$json.toY, $dur)
+      $button = if ($json.button) { [string]$json.button } else { 'left' }
+      [GatitaInput]::DragSmooth([int]$json.fromX, [int]$json.fromY, [int]$json.toX, [int]$json.toY, $dur, $button, [bool]$json.preserveCursor)
       Out-Json @{ ok = $true; fromX = [int]$json.fromX; fromY = [int]$json.fromY; toX = [int]$json.toX; toY = [int]$json.toY }
+    }
+    'gesture' {
+      $pts = @($json.points)
+      [int[]]$xs = $pts | ForEach-Object { [int]$_.x }
+      [int[]]$ys = $pts | ForEach-Object { [int]$_.y }
+      $dur = if ($null -ne $json.durationMs) { [int]$json.durationMs } else { 420 }
+      $button = if ($json.button) { [string]$json.button } else { 'left' }
+      $holdBtn = if ($null -ne $json.holdButton) { [bool]$json.holdButton } else { $true }
+      [GatitaInput]::RunGesture($xs, $ys, $dur, $button, $holdBtn, [bool]$json.preserveCursor)
+      Out-Json @{ ok = $true; points = $pts.Length }
     }
     'wait' {
       $ms = [Math]::Max(10, [Math]::Min(15000, [int]$json.ms))
