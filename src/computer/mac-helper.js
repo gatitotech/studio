@@ -7,6 +7,7 @@ ObjC.import('ApplicationServices');
 
 ObjC.bindFunction('CGPreflightScreenCaptureAccess', ['bool', []]);
 ObjC.bindFunction('CGRequestScreenCaptureAccess', ['bool', []]);
+ObjC.bindFunction('CGEventKeyboardSetUnicodeString', ['void', ['void*', 'unsigned long', 'void*']]);
 
 function decodeBase64Json(b64) {
   const data = $.NSData.alloc.initWithBase64EncodedStringOptions(String(b64 || ''), 0);
@@ -90,7 +91,7 @@ function getActiveWindowInfo() {
     let title = '';
     if (pid > 0) {
       const winList = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0);
-      const len = Number(winList.count);
+      const len = winList ? Number(winList.count) : 0;
       for (let i = 0; i < len; i += 1) {
         const info = winList.objectAtIndex(i);
         const ownerPid = Number(ObjC.unwrap(info.objectForKey('kCGWindowOwnerPID')) || 0);
@@ -221,7 +222,7 @@ function invokeScreenshot(shot) {
 
   const outputPath = String(shot.outputPath);
   const dir = outputPath.replace(/\/[^/]+$/, '');
-  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, null, null);
+  $.NSFileManager.defaultManager.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), $());
 
   const rawPath = `${outputPath}.raw.png`;
   try {
@@ -254,7 +255,7 @@ function invokeScreenshot(shot) {
     }
 
     const reps = srcImage.representations;
-    const firstRep = reps && reps.count > 0 ? reps.objectAtIndex(0) : null;
+    const firstRep = reps && Number(reps.count) > 0 ? reps.objectAtIndex(0) : null;
     const rawW = firstRep ? Number(firstRep.pixelsWide) : Math.round(Number(srcImage.size.width));
     const rawH = firstRep ? Number(firstRep.pixelsHigh) : Math.round(Number(srcImage.size.height));
     const maxWidth = (shot.maxWidth != null && Number(shot.maxWidth) >= 640 && Number(shot.maxWidth) <= 2560)
@@ -432,7 +433,7 @@ function invokeScreenshot(shot) {
       monitors: info.monitors,
     };
   } finally {
-    $.NSFileManager.defaultManager.removeItemAtPathError(rawPath, null);
+    $.NSFileManager.defaultManager.removeItemAtPathError(rawPath, $());
   }
 }
 
@@ -522,9 +523,13 @@ function scrollWheel(clicks, horizontal) {
   ensureAccessibility();
   const c = Math.trunc(Number(clicks) || 0);
   if (!c) return;
-  const ev = horizontal
-    ? $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, 0, c)
-    : $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, c);
+  let ev;
+  if (horizontal) {
+    ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 2, 0);
+    $.CGEventSetIntegerValueField(ev, $.kCGScrollWheelEventDeltaAxis2, c);
+  } else {
+    ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, c);
+  }
   $.CGEventPost($.kCGHIDEventTap, ev);
 }
 
@@ -621,21 +626,30 @@ function typeText(text, charDelayMs) {
   ensureAccessibility();
   const s = String(text || '');
   const delay = Math.max(0, Math.min(50, Number(charDelayMs ?? 6)));
-  for (let i = 0; i < s.length; i += 1) {
-    const ch = s[i];
+  for (const ch of s) {
     if (ch === '\r') continue;
-    if (ch === '\n') {
-      const d = $.CGEventCreateKeyboardEvent(null, 36, true);
-      const u = $.CGEventCreateKeyboardEvent(null, 36, false);
+    if (ch === '\n' || ch === '\t') {
+      const code = ch === '\n' ? 36 : 48;
+      const d = $.CGEventCreateKeyboardEvent(null, code, true);
+      const u = $.CGEventCreateKeyboardEvent(null, code, false);
+      $.CGEventSetFlags(d, 0);
+      $.CGEventSetFlags(u, 0);
       $.CGEventPost($.kCGHIDEventTap, d);
       sleepMs(8);
       $.CGEventPost($.kCGHIDEventTap, u);
     } else {
+      const data = $(ch).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+      if (!data || data.isNil()) continue;
+      const u16Len = Math.floor(Number(data.length) / 2);
+      if (u16Len <= 0) continue;
       const downEv = $.CGEventCreateKeyboardEvent(null, 0, true);
       const upEv = $.CGEventCreateKeyboardEvent(null, 0, false);
-      $.CGEventKeyboardSetUnicodeString(downEv, 1, ch);
-      $.CGEventKeyboardSetUnicodeString(upEv, 1, ch);
+      $.CGEventSetFlags(downEv, 0);
+      $.CGEventSetFlags(upEv, 0);
+      $.CGEventKeyboardSetUnicodeString(downEv, u16Len, data.bytes);
+      $.CGEventKeyboardSetUnicodeString(upEv, u16Len, data.bytes);
       $.CGEventPost($.kCGHIDEventTap, downEv);
+      sleepMs(4);
       $.CGEventPost($.kCGHIDEventTap, upEv);
     }
     if (delay > 0) sleepMs(delay);
