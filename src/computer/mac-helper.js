@@ -8,6 +8,8 @@ ObjC.import('ApplicationServices');
 ObjC.bindFunction('CGPreflightScreenCaptureAccess', ['bool', []]);
 ObjC.bindFunction('CGRequestScreenCaptureAccess', ['bool', []]);
 ObjC.bindFunction('CGEventKeyboardSetUnicodeString', ['void', ['void*', 'unsigned long', 'void*']]);
+ObjC.bindFunction('CGEventPostToPid', ['void', ['int', 'void*']]);
+ObjC.bindFunction('AXIsProcessTrustedWithOptions', ['bool', ['void*']]);
 
 function decodeBase64Json(b64) {
   const data = $.NSData.alloc.initWithBase64EncodedStringOptions(String(b64 || ''), 0);
@@ -94,7 +96,9 @@ function getActiveWindowInfo() {
       const len = winList ? Number(winList.count) : 0;
       for (let i = 0; i < len; i += 1) {
         const info = winList.objectAtIndex(i);
-        const ownerPid = Number(ObjC.unwrap(info.objectForKey('kCGWindowOwnerPID')) || 0);
+        const alpha = Number(ObjC.unwrap(info.objectForKey('kCGWindowAlpha')) ?? 1);
+    if (alpha < 0.05) continue;
+    const ownerPid = Number(ObjC.unwrap(info.objectForKey('kCGWindowOwnerPID')) || 0);
         const layer = Number(ObjC.unwrap(info.objectForKey('kCGWindowLayer')) || 0);
         if (ownerPid === pid && layer === 0) {
           const nameObj = info.objectForKey('kCGWindowName');
@@ -196,11 +200,77 @@ function measurePillSize(text, attrs) {
   return { w: Number(sz.width) + 6, h: Number(sz.height) + 2 };
 }
 
+function findAppWindow(appName) {
+  const query = String(appName || '').trim();
+  if (!query) return null;
+  const queryLower = query.toLowerCase();
+  const running = findRunningApp(query);
+  const targetPid = running ? running.pid : 0;
+
+  const winList = ObjC.castRefToObject(
+    $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll | $.kCGWindowListExcludeDesktopElements, 0),
+  );
+  const len = winList && !winList.isNil() ? Number(winList.count) : 0;
+  let best = null;
+  let bestScore = -1;
+
+  for (let i = 0; i < len; i += 1) {
+    const info = winList.objectAtIndex(i);
+    const layer = Number(ObjC.unwrap(info.objectForKey('kCGWindowLayer')) || 0);
+    if (layer !== 0) continue;
+    const alpha = Number(ObjC.unwrap(info.objectForKey('kCGWindowAlpha')) ?? 1);
+    if (alpha < 0.05) continue;
+    const ownerPid = Number(ObjC.unwrap(info.objectForKey('kCGWindowOwnerPID')) || 0);
+    const ownerName = String(ObjC.unwrap(info.objectForKey('kCGWindowOwnerName')) || '');
+    const titleObj = info.objectForKey('kCGWindowName');
+    const title = titleObj && !titleObj.isNil() ? String(ObjC.unwrap(titleObj) || '').trim() : '';
+    const ownerLower = ownerName.toLowerCase();
+    const titleLower = title.toLowerCase();
+
+    const pidMatch = targetPid > 0 && ownerPid === targetPid;
+    const nameMatch = ownerLower === queryLower || ownerLower.includes(queryLower) || (titleLower && titleLower.includes(queryLower));
+    if (!pidMatch && !nameMatch) continue;
+
+    const b = info.objectForKey('kCGWindowBounds');
+    if (!b || b.isNil()) continue;
+    const left = Math.round(Number(ObjC.unwrap(b.objectForKey('X')) || 0));
+    const top = Math.round(Number(ObjC.unwrap(b.objectForKey('Y')) || 0));
+    const width = Math.round(Number(ObjC.unwrap(b.objectForKey('Width')) || 0));
+    const height = Math.round(Number(ObjC.unwrap(b.objectForKey('Height')) || 0));
+    if (width < 40 || height < 40) continue;
+
+    const windowId = Number(ObjC.unwrap(info.objectForKey('kCGWindowNumber')) || 0);
+    if (!windowId) continue;
+    const onScreen = Boolean(ObjC.unwrap(info.objectForKey('kCGWindowIsOnscreen')));
+    const area = width * height;
+    const score = (pidMatch ? 1_000_000_000 : 0) + (onScreen ? 100_000_000 : 0) + (title ? 10_000_000 : 0) + Math.min(9_999_999, area);
+    if (score > bestScore) {
+      bestScore = score;
+      best = {
+        app: running ? running.name : ownerName,
+        pid: ownerPid,
+        windowId,
+        title,
+        onScreen,
+        bounds: { left, top, width, height },
+      };
+    }
+  }
+  return best;
+}
+
 function invokeScreenshot(shot) {
   const info = getScreensInfo();
   let bounds = info.primaryBounds;
+  let targetAppWindow = null;
 
-  if (shot.crop) {
+  if (shot.app) {
+    targetAppWindow = findAppWindow(shot.app);
+    if (!targetAppWindow) {
+      throw new Error(`No open window found for application: ${shot.app}`);
+    }
+    bounds = targetAppWindow.bounds;
+  } else if (shot.crop) {
     bounds = {
       left: Math.round(Number(shot.crop.left)),
       top: Math.round(Number(shot.crop.top)),
@@ -226,24 +296,67 @@ function invokeScreenshot(shot) {
 
   const rawPath = `${outputPath}.raw.png`;
   try {
-    try {
-      runShell('/usr/sbin/screencapture', [
-        '-x',
-        '-t', 'png',
-        '-R', `${bounds.left},${bounds.top},${bounds.width},${bounds.height}`,
-        rawPath,
-      ]);
-    } catch (err) {
-      if (!$.CGPreflightScreenCaptureAccess()) {
-        throw new Error(
-          'macOS Screen Recording permission is required. ' +
-          'Open System Settings -> Privacy & Security -> Screen Recording and enable your terminal or Gatita Studio.',
+    let srcImage = null;
+    if (targetAppWindow) {
+      // CGWindowListCreateImage captures specific app windows even when covered by other windows
+      // OR located on a different macOS Space / Fullscreen Space — without stealing focus!
+      try {
+        const cgImg = $.CGWindowListCreateImage(
+          $.CGRectNull,
+          $.kCGWindowListOptionIncludingWindow,
+          targetAppWindow.windowId,
+          $.kCGWindowImageBoundsIgnoreFraming,
         );
+        if (cgImg && Number($.CGImageGetWidth(cgImg)) > 0 && Number($.CGImageGetHeight(cgImg)) > 0) {
+          const rep = $.NSBitmapImageRep.alloc.initWithCGImage(cgImg);
+          if (rep && !rep.isNil()) {
+            srcImage = $.NSImage.alloc.initWithSize($.NSMakeSize(Number(rep.pixelsWide), Number(rep.pixelsHigh)));
+            srcImage.addRepresentation(rep);
+          }
+        }
+      } catch {
+        srcImage = null;
       }
-      throw err;
+      if (!srcImage || srcImage.isNil()) {
+        try {
+          runShell('/usr/sbin/screencapture', [
+            '-x',
+            '-o',
+            '-t', 'png',
+            '-l', String(targetAppWindow.windowId),
+            rawPath,
+          ]);
+          srcImage = $.NSImage.alloc.initWithContentsOfFile(rawPath);
+        } catch (err) {
+          if (!$.CGPreflightScreenCaptureAccess()) {
+            throw new Error(
+              'macOS Screen Recording permission is required. ' +
+              'Open System Settings -> Privacy & Security -> Screen Recording and enable your terminal or Gatita Studio.',
+            );
+          }
+          throw err;
+        }
+      }
+    } else {
+      try {
+        runShell('/usr/sbin/screencapture', [
+          '-x',
+          '-t', 'png',
+          '-R', `${bounds.left},${bounds.top},${bounds.width},${bounds.height}`,
+          rawPath,
+        ]);
+      } catch (err) {
+        if (!$.CGPreflightScreenCaptureAccess()) {
+          throw new Error(
+            'macOS Screen Recording permission is required. ' +
+            'Open System Settings -> Privacy & Security -> Screen Recording and enable your terminal or Gatita Studio.',
+          );
+        }
+        throw err;
+      }
+      srcImage = $.NSImage.alloc.initWithContentsOfFile(rawPath);
     }
 
-    const srcImage = $.NSImage.alloc.initWithContentsOfFile(rawPath);
     if (!srcImage || srcImage.isNil()) {
       if (!$.CGPreflightScreenCaptureAccess()) {
         throw new Error(
@@ -434,6 +547,15 @@ function invokeScreenshot(shot) {
       cursorX: cursorPos.x,
       cursorY: cursorPos.y,
       activeWindow: getActiveWindowInfo(),
+      ...(targetAppWindow ? {
+        targetApp: {
+          app: targetAppWindow.app,
+          pid: targetAppWindow.pid,
+          windowId: targetAppWindow.windowId,
+          title: targetAppWindow.title,
+          onScreen: targetAppWindow.onScreen,
+        },
+      } : {}),
       monitors: info.monitors,
     };
   } finally {
@@ -574,33 +696,119 @@ function openApp(appName, url) {
   return { ok: true, app: found ? found.name : (name || targetUrl), ...(found ? { pid: found.pid } : {}) };
 }
 
-function moveMouse(x, y) {
-  ensureAccessibility();
-  const ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
-  $.CGEventPost($.kCGHIDEventTap, ev);
+function resolveBackgroundTarget(appName, background) {
+  if (!background || !appName) return null;
+  const win = findAppWindow(appName);
+  if (win && win.pid > 0) return win;
+  const app = findRunningApp(appName);
+  if (app && app.pid > 0) return { app: app.name, pid: app.pid, windowId: 0, title: '' };
+  throw new Error(`Background target application not found: ${appName}`);
 }
 
-function mouseButton(button, down, clickState = 1, x = null, y = null) {
+function postCgEvent(ev, bgTarget = null) {
+  if (bgTarget && bgTarget.pid > 0) {
+    if (bgTarget.windowId > 0) {
+      // kCGMouseEventWindowUnderMousePointer (91) & ...ThatCanHandleThisEvent (92)
+      $.CGEventSetIntegerValueField(ev, 91, bgTarget.windowId);
+      $.CGEventSetIntegerValueField(ev, 92, bgTarget.windowId);
+    }
+    $.CGEventPostToPid(bgTarget.pid, ev);
+  } else {
+    $.CGEventPost($.kCGHIDEventTap, ev);
+  }
+}
+
+function checkPermissions() {
+  const screenRecording = Boolean($.CGPreflightScreenCaptureAccess());
+  const accessibility = Boolean($.AXIsProcessTrusted());
+  return {
+    ok: true,
+    platform: 'darwin',
+    ready: screenRecording && accessibility,
+    permissions: {
+      screenRecording,
+      accessibility,
+    },
+  };
+}
+
+function requestPermissions(permission = 'all') {
+  const target = String(permission || 'all').toLowerCase();
+  if (target === 'screenrecording' || target === 'screen_recording' || target === 'all') {
+    try {
+      $.CGRequestScreenCaptureAccess();
+    } catch {
+      // Ignore prompt errors.
+    }
+    if (target !== 'all') {
+      try {
+        runShell('/usr/bin/open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture']);
+      } catch {
+        // Ignore open errors.
+      }
+    }
+  }
+  if (target === 'accessibility' || target === 'all') {
+    try {
+      const opts = $.NSMutableDictionary.dictionary;
+      opts.setObjectForKey($(true), $('AXTrustedCheckOptionPrompt'));
+      $.AXIsProcessTrustedWithOptions(opts);
+    } catch {
+      // Ignore prompt errors.
+    }
+    if (target !== 'all') {
+      try {
+        runShell('/usr/bin/open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility']);
+      } catch {
+        // Ignore open errors.
+      }
+    }
+  }
+  if (target === 'all') {
+    const st = checkPermissions();
+    const pane = !st.permissions.screenRecording
+      ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'
+      : (!st.permissions.accessibility
+        ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+        : '');
+    if (pane) {
+      try {
+        runShell('/usr/bin/open', [pane]);
+      } catch {
+        // Ignore open errors.
+      }
+    }
+  }
+  return checkPermissions();
+}
+
+function moveMouse(x, y, bgTarget = null) {
+  ensureAccessibility();
+  const ev = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, $.CGPointMake(x, y), $.kCGMouseButtonLeft);
+  postCgEvent(ev, bgTarget);
+}
+
+function mouseButton(button, down, clickState = 1, x = null, y = null, bgTarget = null) {
   ensureAccessibility();
   const pos = (x != null && y != null) ? { x, y } : getCursorPosition();
   const ev = $.CGEventCreateMouseEvent(null, mouseEventType(button, down ? 'down' : 'up'), $.CGPointMake(pos.x, pos.y), cgButtonCode(button));
   $.CGEventSetIntegerValueField(ev, $.kCGMouseEventClickState, clickState);
-  $.CGEventPost($.kCGHIDEventTap, ev);
+  postCgEvent(ev, bgTarget);
 }
 
-function clickMouse(button, count, x = null, y = null, preserveCursor = false) {
+function clickMouse(button, count, x = null, y = null, preserveCursor = false, bgTarget = null) {
   ensureAccessibility();
   const times = Math.max(1, Math.min(3, Math.trunc(Number(count) || 1)));
-  return withPreservedCursor(preserveCursor, () => {
+  return withPreservedCursor(preserveCursor && !bgTarget, () => {
     if (x != null && y != null) {
-      moveMouse(x, y);
+      moveMouse(x, y, bgTarget);
       sleepMs(35);
     }
     const pos = (x != null && y != null) ? { x, y } : getCursorPosition();
     for (let i = 1; i <= times; i += 1) {
-      mouseButton(button, true, i, pos.x, pos.y);
+      mouseButton(button, true, i, pos.x, pos.y, bgTarget);
       sleepMs(28);
-      mouseButton(button, false, i, pos.x, pos.y);
+      mouseButton(button, false, i, pos.x, pos.y, bgTarget);
       if (i < times) sleepMs(45);
     }
     return pos;
@@ -611,18 +819,18 @@ function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-function dragMouse(fromX, fromY, toX, toY, durationMs, button = 'left', preserveCursor = false) {
+function dragMouse(fromX, fromY, toX, toY, durationMs, button = 'left', preserveCursor = false, bgTarget = null) {
   ensureAccessibility();
-  return withPreservedCursor(preserveCursor, () => {
+  return withPreservedCursor(preserveCursor && !bgTarget, () => {
     const downType = mouseEventType(button, 'down');
     const dragType = mouseEventType(button, 'drag');
     const upType = mouseEventType(button, 'up');
     const btnCode = cgButtonCode(button);
 
-    moveMouse(fromX, fromY);
+    moveMouse(fromX, fromY, bgTarget);
     sleepMs(40);
     const downEv = $.CGEventCreateMouseEvent(null, downType, $.CGPointMake(fromX, fromY), btnCode);
-    $.CGEventPost($.kCGHIDEventTap, downEv);
+    postCgEvent(downEv, bgTarget);
     sleepMs(40);
 
     const dur = Math.max(80, Math.min(3000, Number(durationMs) || 320));
@@ -633,31 +841,31 @@ function dragMouse(fromX, fromY, toX, toY, durationMs, button = 'left', preserve
       const x = Math.round(fromX + (toX - fromX) * k);
       const y = Math.round(fromY + (toY - fromY) * k);
       const dragEv = $.CGEventCreateMouseEvent(null, dragType, $.CGPointMake(x, y), btnCode);
-      $.CGEventPost($.kCGHIDEventTap, dragEv);
+      postCgEvent(dragEv, bgTarget);
       sleepMs(stepSleep);
     }
     sleepMs(40);
     const upEv = $.CGEventCreateMouseEvent(null, upType, $.CGPointMake(toX, toY), btnCode);
-    $.CGEventPost($.kCGHIDEventTap, upEv);
+    postCgEvent(upEv, bgTarget);
   });
 }
 
-function runGesture(points, durationMs, button = 'left', holdButton = true, preserveCursor = false) {
+function runGesture(points, durationMs, button = 'left', holdButton = true, preserveCursor = false, bgTarget = null) {
   ensureAccessibility();
   const list = Array.isArray(points) ? points : [];
   if (list.length < 2) throw new Error('gesture requires at least 2 points.');
-  return withPreservedCursor(preserveCursor, () => {
+  return withPreservedCursor(preserveCursor && !bgTarget, () => {
     const btnCode = cgButtonCode(button);
     const downType = mouseEventType(button, 'down');
     const moveType = holdButton ? mouseEventType(button, 'drag') : $.kCGEventMouseMoved;
     const upType = mouseEventType(button, 'up');
 
     const start = list[0];
-    moveMouse(start.x, start.y);
+    moveMouse(start.x, start.y, bgTarget);
     sleepMs(35);
     if (holdButton) {
       const downEv = $.CGEventCreateMouseEvent(null, downType, $.CGPointMake(start.x, start.y), btnCode);
-      $.CGEventPost($.kCGHIDEventTap, downEv);
+      postCgEvent(downEv, bgTarget);
       sleepMs(35);
     }
 
@@ -690,7 +898,7 @@ function runGesture(points, durationMs, button = 'left', holdButton = true, pres
       const x = Math.round(p0.x + (p1.x - p0.x) * localT);
       const y = Math.round(p0.y + (p1.y - p0.y) * localT);
       const ev = $.CGEventCreateMouseEvent(null, moveType, $.CGPointMake(x, y), btnCode);
-      $.CGEventPost($.kCGHIDEventTap, ev);
+      postCgEvent(ev, bgTarget);
       sleepMs(stepSleep);
     }
 
@@ -698,18 +906,18 @@ function runGesture(points, durationMs, button = 'left', holdButton = true, pres
     if (holdButton) {
       sleepMs(30);
       const upEv = $.CGEventCreateMouseEvent(null, upType, $.CGPointMake(end.x, end.y), btnCode);
-      $.CGEventPost($.kCGHIDEventTap, upEv);
+      postCgEvent(upEv, bgTarget);
     }
   });
 }
 
-function scrollWheel(clicks, horizontal, x = null, y = null, preserveCursor = false) {
+function scrollWheel(clicks, horizontal, x = null, y = null, preserveCursor = false, bgTarget = null) {
   ensureAccessibility();
   const c = Math.trunc(Number(clicks) || 0);
   if (!c) return;
-  withPreservedCursor(preserveCursor, () => {
+  withPreservedCursor(preserveCursor && !bgTarget, () => {
     if (x != null && y != null) {
-      moveMouse(x, y);
+      moveMouse(x, y, bgTarget);
       sleepMs(30);
     }
     let ev;
@@ -719,7 +927,7 @@ function scrollWheel(clicks, horizontal, x = null, y = null, preserveCursor = fa
     } else {
       ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, c);
     }
-    $.CGEventPost($.kCGHIDEventTap, ev);
+    postCgEvent(ev, bgTarget);
   });
 }
 
@@ -771,7 +979,7 @@ function modifierMaskFor(token) {
   return 0;
 }
 
-function keyCombo(combo, holdMs) {
+function keyCombo(combo, holdMs, bgTarget = null) {
   ensureAccessibility();
   const parts = String(combo || '').split('+').map((s) => s.trim()).filter(Boolean);
   if (!parts.length) throw new Error('Empty key combo.');
@@ -789,30 +997,30 @@ function keyCombo(combo, holdMs) {
     flags |= codes[i].mask;
     const ev = $.CGEventCreateKeyboardEvent(null, codes[i].code, true);
     $.CGEventSetFlags(ev, flags);
-    $.CGEventPost($.kCGHIDEventTap, ev);
+    postCgEvent(ev, bgTarget);
     sleepMs(15);
   }
 
   const main = codes[codes.length - 1];
   const downEv = $.CGEventCreateKeyboardEvent(null, main.code, true);
   $.CGEventSetFlags(downEv, flags);
-  $.CGEventPost($.kCGHIDEventTap, downEv);
+  postCgEvent(downEv, bgTarget);
   sleepMs(hold);
 
   const upEv = $.CGEventCreateKeyboardEvent(null, main.code, false);
   $.CGEventSetFlags(upEv, flags);
-  $.CGEventPost($.kCGHIDEventTap, upEv);
+  postCgEvent(upEv, bgTarget);
 
   for (let i = codes.length - 2; i >= 0; i -= 1) {
     flags &= ~codes[i].mask;
     sleepMs(15);
     const modUp = $.CGEventCreateKeyboardEvent(null, codes[i].code, false);
     $.CGEventSetFlags(modUp, flags);
-    $.CGEventPost($.kCGHIDEventTap, modUp);
+    postCgEvent(modUp, bgTarget);
   }
 }
 
-function typeText(text, charDelayMs) {
+function typeText(text, charDelayMs, bgTarget = null) {
   ensureAccessibility();
   const s = String(text || '');
   const delay = Math.max(0, Math.min(50, Number(charDelayMs ?? 6)));
@@ -824,9 +1032,9 @@ function typeText(text, charDelayMs) {
       const u = $.CGEventCreateKeyboardEvent(null, code, false);
       $.CGEventSetFlags(d, 0);
       $.CGEventSetFlags(u, 0);
-      $.CGEventPost($.kCGHIDEventTap, d);
+      postCgEvent(d, bgTarget);
       sleepMs(8);
-      $.CGEventPost($.kCGHIDEventTap, u);
+      postCgEvent(u, bgTarget);
     } else {
       const data = $(ch).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
       if (!data || data.isNil()) continue;
@@ -838,22 +1046,25 @@ function typeText(text, charDelayMs) {
       $.CGEventSetFlags(upEv, 0);
       $.CGEventKeyboardSetUnicodeString(downEv, u16Len, data.bytes);
       $.CGEventKeyboardSetUnicodeString(upEv, u16Len, data.bytes);
-      $.CGEventPost($.kCGHIDEventTap, downEv);
+      postCgEvent(downEv, bgTarget);
       sleepMs(4);
-      $.CGEventPost($.kCGHIDEventTap, upEv);
+      postCgEvent(upEv, bgTarget);
     }
     if (delay > 0) sleepMs(delay);
   }
 }
 
-function runSingleStep(step) {
+function runSingleStep(step, defaultBgTarget = null) {
   if (step.delayMs != null && Number(step.delayMs) > 0) {
     sleepMs(Math.min(15000, Number(step.delayMs)));
   }
+  const bgTarget = (step.app && step.background)
+    ? resolveBackgroundTarget(step.app, true)
+    : defaultBgTarget;
   const act = String(step.action || '');
   switch (act) {
     case 'move':
-      moveMouse(Number(step.x), Number(step.y));
+      moveMouse(Number(step.x), Number(step.y), bgTarget);
       break;
     case 'click': {
       const btn = step.button ? String(step.button) : 'left';
@@ -864,22 +1075,23 @@ function runSingleStep(step) {
         step.x != null ? Number(step.x) : null,
         step.y != null ? Number(step.y) : null,
         Boolean(step.preserveCursor),
+        bgTarget,
       );
       break;
     }
     case 'mouse_down':
       if (step.x != null && step.y != null) {
-        moveMouse(Number(step.x), Number(step.y));
+        moveMouse(Number(step.x), Number(step.y), bgTarget);
         sleepMs(40);
       }
-      mouseButton(step.button || 'left', true);
+      mouseButton(step.button || 'left', true, 1, null, null, bgTarget);
       break;
     case 'mouse_up':
       if (step.x != null && step.y != null) {
-        moveMouse(Number(step.x), Number(step.y));
+        moveMouse(Number(step.x), Number(step.y), bgTarget);
         sleepMs(40);
       }
-      mouseButton(step.button || 'left', false);
+      mouseButton(step.button || 'left', false, 1, null, null, bgTarget);
       break;
     case 'drag':
       dragMouse(
@@ -890,6 +1102,7 @@ function runSingleStep(step) {
         step.durationMs,
         step.button || 'left',
         Boolean(step.preserveCursor),
+        bgTarget,
       );
       break;
     case 'gesture':
@@ -899,6 +1112,7 @@ function runSingleStep(step) {
         step.button || 'left',
         step.holdButton !== false,
         Boolean(step.preserveCursor),
+        bgTarget,
       );
       break;
     case 'scroll':
@@ -908,13 +1122,14 @@ function runSingleStep(step) {
         step.x != null ? Number(step.x) : null,
         step.y != null ? Number(step.y) : null,
         Boolean(step.preserveCursor),
+        bgTarget,
       );
       break;
     case 'type':
-      typeText(step.text, step.charDelayMs);
+      typeText(step.text, step.charDelayMs, bgTarget);
       break;
     case 'key':
-      keyCombo(step.keys, step.holdMs);
+      keyCombo(step.keys, step.holdMs, bgTarget);
       break;
     case 'wait':
       sleepMs(Math.max(10, Math.min(15000, Number(step.ms))));
@@ -954,6 +1169,10 @@ function run(argv) {
           },
         });
       }
+      case 'check_permissions':
+        return JSON.stringify(checkPermissions());
+      case 'request_permissions':
+        return JSON.stringify(requestPermissions(json.permission));
       case 'screenshot':
         return JSON.stringify(invokeScreenshot(json));
       case 'list_apps':
@@ -962,10 +1181,13 @@ function run(argv) {
         return JSON.stringify(focusApp(json.app, Boolean(json.launch)));
       case 'open_app':
         return JSON.stringify(openApp(json.app, json.url));
-      case 'move':
-        moveMouse(Math.round(Number(json.x)), Math.round(Number(json.y)));
-        return JSON.stringify({ ok: true, x: Math.round(Number(json.x)), y: Math.round(Number(json.y)) });
+      case 'move': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
+        moveMouse(Math.round(Number(json.x)), Math.round(Number(json.y)), bgTarget);
+        return JSON.stringify({ ok: true, x: Math.round(Number(json.x)), y: Math.round(Number(json.y)), ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
+      }
       case 'click': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
         const button = json.button ? String(json.button) : 'left';
         const count = json.count != null ? Math.trunc(Number(json.count)) : (json.doubleClick ? 2 : 1);
         const hasXY = json.x != null && json.y != null;
@@ -975,26 +1197,34 @@ function run(argv) {
           hasXY ? Math.round(Number(json.x)) : null,
           hasXY ? Math.round(Number(json.y)) : null,
           Boolean(json.preserveCursor),
+          bgTarget,
         );
-        return JSON.stringify({ ok: true, button, count, x: clickedPos.x, y: clickedPos.y });
+        return JSON.stringify({ ok: true, button, count, x: clickedPos.x, y: clickedPos.y, ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
       }
       case 'scroll': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
         scrollWheel(
           json.clicks,
           Boolean(json.horizontal),
           json.x != null ? Math.round(Number(json.x)) : null,
           json.y != null ? Math.round(Number(json.y)) : null,
           Boolean(json.preserveCursor),
+          bgTarget,
         );
-        return JSON.stringify({ ok: true, clicks: Math.trunc(Number(json.clicks)), horizontal: Boolean(json.horizontal) });
+        return JSON.stringify({ ok: true, clicks: Math.trunc(Number(json.clicks)), horizontal: Boolean(json.horizontal), ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
       }
-      case 'type':
-        typeText(json.text, json.charDelayMs);
-        return JSON.stringify({ ok: true, characters: String(json.text || '').length });
-      case 'key':
-        keyCombo(json.keys, json.holdMs);
-        return JSON.stringify({ ok: true, keys: String(json.keys || '') });
-      case 'drag':
+      case 'type': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
+        typeText(json.text, json.charDelayMs, bgTarget);
+        return JSON.stringify({ ok: true, characters: String(json.text || '').length, ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
+      }
+      case 'key': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
+        keyCombo(json.keys, json.holdMs, bgTarget);
+        return JSON.stringify({ ok: true, keys: String(json.keys || ''), ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
+      }
+      case 'drag': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
         dragMouse(
           Math.round(Number(json.fromX)),
           Math.round(Number(json.fromY)),
@@ -1003,6 +1233,7 @@ function run(argv) {
           json.durationMs,
           json.button ? String(json.button) : 'left',
           Boolean(json.preserveCursor),
+          bgTarget,
         );
         return JSON.stringify({
           ok: true,
@@ -1010,8 +1241,11 @@ function run(argv) {
           fromY: Math.round(Number(json.fromY)),
           toX: Math.round(Number(json.toX)),
           toY: Math.round(Number(json.toY)),
+          ...(bgTarget ? { background: true, app: bgTarget.app } : {}),
         });
+      }
       case 'gesture': {
+        const bgTarget = resolveBackgroundTarget(json.app, Boolean(json.background));
         const pts = (Array.isArray(json.points) ? json.points : []).map((p) => ({
           x: Math.round(Number(p.x)),
           y: Math.round(Number(p.y)),
@@ -1022,8 +1256,9 @@ function run(argv) {
           json.button ? String(json.button) : 'left',
           json.holdButton !== false,
           Boolean(json.preserveCursor),
+          bgTarget,
         );
-        return JSON.stringify({ ok: true, points: pts.length });
+        return JSON.stringify({ ok: true, points: pts.length, ...(bgTarget ? { background: true, app: bgTarget.app } : {}) });
       }
       case 'wait': {
         const ms = Math.max(10, Math.min(15000, Math.round(Number(json.ms) || 0)));
@@ -1031,10 +1266,11 @@ function run(argv) {
         return JSON.stringify({ ok: true, waitedMs: ms });
       }
       case 'sequence': {
+        const defaultBg = resolveBackgroundTarget(json.app, Boolean(json.background));
         const steps = Array.isArray(json.steps) ? json.steps : [];
         let completed = 0;
         for (const s of steps) {
-          runSingleStep(s);
+          runSingleStep(s, defaultBg);
           completed += 1;
         }
         let shotOut = null;
@@ -1043,7 +1279,7 @@ function run(argv) {
           if (delayAfter > 0) sleepMs(delayAfter);
           shotOut = invokeScreenshot(json.screenshotAfter);
         }
-        return JSON.stringify({ ok: true, completedSteps: completed, screenshot: shotOut });
+        return JSON.stringify({ ok: true, completedSteps: completed, screenshot: shotOut, ...(defaultBg ? { background: true, app: defaultBg.app } : {}) });
       }
       case 'cursor': {
         const pos = getCursorPosition();

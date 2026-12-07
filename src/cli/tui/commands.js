@@ -23,13 +23,13 @@ export const SLASH_COMMANDS = [
   { name: 'delete', description: 'Delete this chat' },
   { name: 'folders', description: 'Choose a folder' },
   { name: 'folder', description: 'Move this chat to a folder' },
-  { name: 'usage', description: 'Show token usage and limits' },
+  { name: 'usage', aliases: ['creds'], description: 'Show Creds balance, active passes, and history' },
+  { name: 'claim', description: 'Claim your daily UTC Creds' },
   { name: 'plan', aliases: ['p'], description: 'Plan mode: ask first, then write a buildable plan' },
   { name: 'build', aliases: ['b'], description: 'Build mode: build the approved plan or send a normal prompt' },
   { name: 'goal', description: 'Keep working until a goal is complete: /goal <task>, /goal stop' },
   { name: 'details', description: 'Show or hide work details in the transcript' },
-  { name: 'reset', description: 'Use a banked reset to refill your limits' },
-  { name: 'admin', description: 'Admin: reset usage or grant banked resets' },
+  { name: 'admin', description: 'Admin: grant Creds to users or view grant history' },
   { name: 'compact', description: 'Summarize and shrink this conversation' },
   { name: 'clear', description: 'Clear this chat history' },
   { name: 'init', description: 'Create AGENTS.md project notes' },
@@ -485,7 +485,11 @@ export async function executeSlashCommand(app, rawName, args = '', raw = '') {
       return;
     }
     case 'usage':
+    case 'creds':
       await app.openUsageDialog();
+      return;
+    case 'claim':
+      await app.claimDailyCreds();
       return;
     case 'plan': {
       const value = args.trim();
@@ -576,7 +580,7 @@ export async function executeSlashCommand(app, rawName, args = '', raw = '') {
       if (typeof app.toggleWork === 'function') app.toggleWork();
       return;
     case 'reset':
-      await app.useBankedReset();
+      flash(app, 'Banked resets were replaced by Creds. Use /claim for daily Creds or /creds to view passes.', 'warning');
       return;
     case 'admin':
       await app.runAdminCommand(args);

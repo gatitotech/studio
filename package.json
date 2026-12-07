@@ -1,6 +1,6 @@
 {
   "name": "gatita-studio",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Gatita Studio, a full-screen terminal coding agent for Gatita.",
   "type": "module",
   "private": false,

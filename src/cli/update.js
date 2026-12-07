@@ -98,12 +98,21 @@ export async function checkForUpdate({ force = false } = {}) {
   }
 
   const version = String(latest?.version || '').trim();
+  const minVersion = String(latest?.minVersion || '').trim() || null;
   const outOfDate = Boolean(version) && compareVersions(version, CLIENT_VERSION) > 0;
+  const required = Boolean(
+    outOfDate && (
+      latest?.required === true
+      || (minVersion && compareVersions(minVersion, CLIENT_VERSION) > 0)
+    ),
+  );
   const nextState = {
     ...state,
     lastCheckAt: now,
     checked: true,
     latestVersion: version,
+    minVersion,
+    required,
     outOfDate,
     tarball: resolveDownloadUrl(latest?.download || latest?.tarball),
     sha256: normalizeSha256(latest?.sha256),
@@ -120,10 +129,15 @@ export function isOutOfDate(state) {
 
 export function formatUpdateNotice(state) {
   if (!isOutOfDate(state)) return null;
+  const required = Boolean(state?.required);
   return {
     current: CLIENT_VERSION,
     latest: state.latestVersion,
-    message: `Gatita Studio ${state.latestVersion} is available (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`,
+    minVersion: state.minVersion || null,
+    required,
+    message: required
+      ? `Required update: Gatita Studio ${state.latestVersion} is required (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`
+      : `Gatita Studio ${state.latestVersion} is available (you have ${CLIENT_VERSION}). Run /update or gatita-studio update to upgrade.`,
     size: state.size ? formatBytes(state.size) : null,
   };
 }

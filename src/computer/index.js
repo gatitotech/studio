@@ -302,6 +302,7 @@ export function createComputerController({ config, onActivity = null }) {
   }
 
   async function takeScreenshot({
+    app,
     fullScreen = false,
     monitor,
     region,
@@ -314,9 +315,10 @@ export function createComputerController({ config, onActivity = null }) {
     enabled();
     const useCols = clampGridSize(cols, 4, 26, DEFAULT_GRID_COLS);
     const useRows = clampGridSize(rows, 4, 20, DEFAULT_GRID_ROWS);
+    const targetApp = String(app || '').trim();
 
     let crop = null;
-    if (region) {
+    if (region && !targetApp) {
       const base = await ensureFrame();
       const regionBox = parseRegionRef(region, { cols: base.cols, rows: base.rows });
       crop = resolveCropPixels(regionBox, base);
@@ -325,7 +327,11 @@ export function createComputerController({ config, onActivity = null }) {
     const dir = shotDirectory();
     fs.mkdirSync(dir, { recursive: true });
     const outputPath = path.join(dir, `shot-${Date.now()}.png`);
-    emitActivity({ type: 'status', label: region ? 'Zooming region' : 'Viewing screen' });
+    if (targetApp) {
+      emitActivity({ type: 'app', app: targetApp, action: 'capture' });
+    } else {
+      emitActivity({ type: 'status', label: region ? 'Zooming region' : 'Viewing screen' });
+    }
     const payload = {
       action: 'screenshot',
       outputPath,
@@ -339,12 +345,16 @@ export function createComputerController({ config, onActivity = null }) {
     const lc = activeLastClickPayload();
     if (lc) payload.lastClick = lc;
     if (virtualCursor) payload.virtualCursor = { ...virtualCursor };
+    if (targetApp) payload.app = targetApp;
     if (Number.isInteger(monitor)) payload.monitor = monitor;
     if (crop) payload.crop = crop;
 
     const result = await runPlatformHelper(payload);
     cleanOldShots();
-    updateFrameFromShot({ ...result, fullScreen: Boolean(fullScreen) }, Boolean(crop));
+    const isWindowCapture = Boolean(targetApp || result.targetApp);
+    if (result.targetApp?.app) activeApp = result.targetApp.app;
+    else if (targetApp) activeApp = targetApp;
+    updateFrameFromShot({ ...result, fullScreen: Boolean(fullScreen) }, Boolean(crop || isWindowCapture));
     const encoded = encodeImageDataUrl(result.path || outputPath, result.mediaType);
     return {
       ...result,
@@ -360,6 +370,7 @@ export function createComputerController({ config, onActivity = null }) {
     const delayMs = Math.max(0, Math.min(5000, Math.round(Number(options.screenshotDelayMs ?? 250))));
     if (delayMs > 0) await sleep(delayMs);
     return takeScreenshot({
+      app: options.background ? (options.app || activeApp) : options.screenshotApp,
       grid: options.grid,
       cols: options.cols,
       rows: options.rows,
@@ -400,16 +411,22 @@ export function createComputerController({ config, onActivity = null }) {
     return res;
   }
 
-  async function maybeFocusTargetApp(app) {
-    const name = String(app || '').trim();
-    if (!name) return;
+  async function maybeFocusTargetApp(app, background = false) {
+    const name = String(app || (background ? activeApp : '') || '').trim();
+    if (!name) return null;
+    if (background) {
+      activeApp = name;
+      emitActivity({ type: 'app', app: name, action: 'background' });
+      return { app: name, background: true };
+    }
     await focusApp(name, { launch: false });
     await sleep(120);
+    return null;
   }
 
   async function dragInternal(options = {}) {
     enabled();
-    await maybeFocusTargetApp(options.app);
+    const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
     const fromPt = await resolveStepTarget({
       cell: options.fromCell,
       nx: options.fromNx,
@@ -451,6 +468,7 @@ export function createComputerController({ config, onActivity = null }) {
       button,
       durationMs,
       preserveCursor: true,
+      ...(bg ? { app: bg.app, background: true } : {}),
     });
     virtualCursor = { x: toPt.x, y: toPt.y };
     recordClick(toPt.x, toPt.y);
@@ -458,9 +476,43 @@ export function createComputerController({ config, onActivity = null }) {
     return screenshot ? { ...res, screenshot } : res;
   }
 
+  async function checkPermissions() {
+    if (!currentPlatformSupported || !fs.existsSync(COMPUTER_HELPER_PATH)) {
+      return {
+        ok: true,
+        platform: process.platform,
+        ready: false,
+        available: false,
+        permissions: { screenRecording: false, accessibility: false },
+      };
+    }
+    try {
+      const res = await runPlatformHelper({ action: 'check_permissions' }, { timeoutMs: 8000 });
+      return { ...res, available: true };
+    } catch (err) {
+      return {
+        ok: false,
+        platform: process.platform,
+        ready: false,
+        available: true,
+        error: err?.message || 'Permission check failed.',
+        permissions: { screenRecording: false, accessibility: false },
+      };
+    }
+  }
+
+  async function requestPermissions(permission = 'all') {
+    if (!currentPlatformSupported || !fs.existsSync(COMPUTER_HELPER_PATH)) {
+      throw new ToolError('computer_unsupported', `Computer use is not supported on ${process.platform}.`);
+    }
+    return runPlatformHelper({ action: 'request_permissions', permission }, { timeoutMs: 12000 });
+  }
+
   return {
     available: currentPlatformSupported && fs.existsSync(COMPUTER_HELPER_PATH),
     enabled: Boolean(config.computerUse),
+    checkPermissions,
+    requestPermissions,
 
     setActive(active, meta = {}) {
       const next = Boolean(active);
@@ -510,7 +562,7 @@ export function createComputerController({ config, onActivity = null }) {
 
     async click(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const button = options.button || 'left';
       const count = Math.max(1, Math.min(3, Math.trunc(Number(options.count) || (options.doubleClick ? 2 : 1))));
       const payload = {
@@ -518,6 +570,7 @@ export function createComputerController({ config, onActivity = null }) {
         button,
         count,
         preserveCursor: true,
+        ...(bg ? { app: bg.app, background: true } : {}),
       };
       let pt = null;
       if (hasAnyTarget(options)) {
@@ -544,12 +597,13 @@ export function createComputerController({ config, onActivity = null }) {
 
     async scroll(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const payload = {
         action: 'scroll',
         clicks: options.clicks,
         horizontal: Boolean(options.horizontal),
         preserveCursor: true,
+        ...(bg ? { app: bg.app, background: true } : {}),
       };
       let pt = null;
       if (hasAnyTarget(options)) {
@@ -572,22 +626,32 @@ export function createComputerController({ config, onActivity = null }) {
 
     async type(text, options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const charDelayMs = options.charDelayMs ?? 6;
       const str = String(text ?? '');
       emitActivity({ type: 'type', characters: str.length, preview: str.slice(0, 24) });
-      const res = await runPlatformHelper({ action: 'type', text: str, charDelayMs });
+      const res = await runPlatformHelper({
+        action: 'type',
+        text: str,
+        charDelayMs,
+        ...(bg ? { app: bg.app, background: true } : {}),
+      });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
 
     async key(keys, options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const holdMs = options.holdMs ?? 35;
       await suppressEscIfNeeded(keys);
       emitActivity({ type: 'key', keys: String(keys || '') });
-      const res = await runPlatformHelper({ action: 'key', keys, holdMs });
+      const res = await runPlatformHelper({
+        action: 'key',
+        keys,
+        holdMs,
+        ...(bg ? { app: bg.app, background: true } : {}),
+      });
       const screenshot = await maybeFollowupScreenshot(options);
       return screenshot ? { ...res, screenshot } : res;
     },
@@ -596,7 +660,7 @@ export function createComputerController({ config, onActivity = null }) {
 
     async gesture(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const rawPoints = Array.isArray(options.points) ? options.points : [];
       if (rawPoints.length < 2) {
         throw new ToolError('bad_arguments', 'gesture requires at least 2 points.');
@@ -625,6 +689,7 @@ export function createComputerController({ config, onActivity = null }) {
         holdButton,
         durationMs,
         preserveCursor: true,
+        ...(bg ? { app: bg.app, background: true } : {}),
       });
       const lastPt = pts[pts.length - 1];
       virtualCursor = { x: lastPt.x, y: lastPt.y };
@@ -635,7 +700,7 @@ export function createComputerController({ config, onActivity = null }) {
 
     async swipe(options = {}) {
       enabled();
-      await maybeFocusTargetApp(options.app);
+      const bg = await maybeFocusTargetApp(options.app, Boolean(options.background));
       const dir = String(options.direction || 'up').trim().toLowerCase();
       if (!['up', 'down', 'left', 'right'].includes(dir)) {
         throw new ToolError('bad_arguments', 'swipe direction must be up, down, left, or right.');
@@ -658,6 +723,7 @@ export function createComputerController({ config, onActivity = null }) {
       else if (dir === 'right') endNx = clampNorm(startNorm.nx + dist);
 
       return dragInternal({
+        ...(bg ? { app: bg.app, background: true } : {}),
         fromNx: startNorm.nx,
         fromNy: startNorm.ny,
         toNx: endNx,
@@ -841,7 +907,15 @@ export function createComputerController({ config, onActivity = null }) {
         emitActivity({ type: 'suppress_esc', durationMs: Math.min(5000, totalWaitMs + 800) });
         if (typeof onActivity === 'function') await sleep(25);
       }
-      emitActivity({ type: 'status', label: `Running ${resolvedSteps.length}-step sequence` });
+      const keyStep = resolvedSteps.find((s) => s.action === 'key');
+      const typeStep = resolvedSteps.find((s) => s.action === 'type');
+      if (keyStep) {
+        emitActivity({ type: 'key', keys: keyStep.keys });
+      } else if (typeStep) {
+        emitActivity({ type: 'type', characters: typeStep.text.length, preview: typeStep.text.slice(0, 24) });
+      } else {
+        emitActivity({ type: 'status', label: `Running ${resolvedSteps.length}-step sequence` });
+      }
       if (pendingClickCoord) {
         await glideCursor(pendingClickCoord, 140);
         recordClick(pendingClickCoord.x, pendingClickCoord.y);
@@ -913,9 +987,12 @@ export function formatResolutionLine(shot) {
   const monitors = Array.isArray(shot.monitors) && shot.monitors.length > 1
     ? ` across ${shot.monitors.length} monitors`
     : '';
+  const appTag = shot.targetApp?.app
+    ? ` [APP WINDOW: ${shot.targetApp.app}${shot.targetApp.title && shot.targetApp.title !== shot.targetApp.app ? ` — ${shot.targetApp.title}` : ''} — nx/ny map inside this window]`
+    : '';
   const zoomTag = shot.isRegion ? ' [ZOOMED REGION — nx/ny map inside this crop]' : '';
   const parts = [
-    `Screenshot ${frame.width}x${frame.height}${origin}${scaleStr}${monitors} (image ${shot.width}x${shot.height})${zoomTag}.`,
+    `Screenshot ${frame.width}x${frame.height}${origin}${scaleStr}${monitors} (image ${shot.width}x${shot.height})${appTag}${zoomTag}.`,
   ];
 
   if (shot.cursorX != null && shot.cursorY != null) {
@@ -999,7 +1076,7 @@ export function createComputerTool({ computer }) {
       '1. Call screenshot first. Screenshots overlay non-occluding 0–1000 gridlines (major 100, minor 50), 4-edge 100..900 rulers, edge A–P / 1–10 labels, an orange cursor ring, and a cyan crosshair on the previous click.',
       '2. Prefer exact normalized nx/ny (0–1000) read from the 4-edge rulers for buttons/icons/links, OR cell ("E4", "E4:tl", etc.) — works identically on 720p, 1080p, Retina, 4K, ultrawide, and multi-monitor displays.',
       '3. For small/dense UI controls or after any miss, call screenshot with region (e.g. "D4:G6", "E4", or {nx0, ny0, nx1, ny1}) to zoom in at high resolution; subsequent nx/ny/cell coordinates map inside that zoomed region.',
-      '4. Use list_apps, focus_app, open_app (or the optional `app` parameter on input actions) to target specific apps cleanly, and drag/gesture/swipe for smooth pointer gestures.',
+      '4. Use list_apps, focus_app, open_app, screenshot(app: "<App>") to capture a specific app window even while covered in the background, and pass app + background: true on click/scroll/type/key/drag/gesture/swipe to interact with a background app without stealing focus (if an app ignores background clicks, fall back to focus_app).',
       '5. Use action="sequence" (or screenshotAfter: true on click/type/key/drag/gesture/swipe) to act and immediately receive a fresh screenshot.',
     ].join('\n'),
     parameters: {
@@ -1010,7 +1087,8 @@ export function createComputerTool({ computer }) {
           enum: ['screenshot', 'click', 'move', 'drag', 'gesture', 'swipe', 'scroll', 'type', 'key', 'wait', 'sequence', 'cursor', 'info', 'list_apps', 'focus_app', 'open_app'],
           description: 'Action to perform.',
         },
-        app: { type: 'string', description: 'Application name to list/focus/open, or focus before performing click/drag/gesture/swipe/scroll/type/key.' },
+        app: { type: 'string', description: 'Application name to screenshot (even in the background), list/focus/open, or target for click/drag/gesture/swipe/scroll/type/key.' },
+        background: { type: 'boolean', description: 'Send input to `app` in the background without stealing focus or disturbing the user (supported on macOS via PID events, Windows via PostMessage, Linux X11 via xdotool --window; if an app ignores background clicks, fall back to focus_app).' },
         url: { type: 'string', description: 'Optional URL or file path to open with action="open_app".' },
         launch: { type: 'boolean', description: 'Launch the app if not running (for action="focus_app").' },
         cell: { type: 'string', description: 'Grid cell from the screenshot overlay, e.g. "E4", "G7:tl", "B2:bottom".' },
@@ -1100,6 +1178,7 @@ export function createComputerTool({ computer }) {
         }
         case 'screenshot': {
           const shot = await computer.screenshot({
+            app: args.app,
             fullScreen: args.fullScreen,
             monitor: args.monitor,
             region: args.region,
@@ -1109,7 +1188,9 @@ export function createComputerTool({ computer }) {
             maxWidth: args.maxWidth,
           });
           return {
-            title: args.region ? `Zoomed screenshot (${typeof args.region === 'string' ? args.region : 'region'})` : 'Took a screenshot',
+            title: args.app
+              ? `Captured ${shot.targetApp?.app || args.app} window`
+              : (args.region ? `Zoomed screenshot (${typeof args.region === 'string' ? args.region : 'region'})` : 'Took a screenshot'),
             output: formatResolutionLine(shot),
             images: shot.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || 'image/png' }] : [],
             meta: {
@@ -1126,6 +1207,7 @@ export function createComputerTool({ computer }) {
               cursorX: shot.cursorX,
               cursorY: shot.cursorY,
               activeWindow: shot.activeWindow || null,
+              targetApp: shot.targetApp || null,
             },
           };
         }
@@ -1155,6 +1237,7 @@ export function createComputerTool({ computer }) {
         case 'click': {
           const result = await computer.click({
             app: args.app,
+            background: Boolean(args.background),
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -1175,7 +1258,7 @@ export function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: formatStepSummary(args),
-            output: `Clicked ${result.button} (x${result.count || 1}) at ${result.x},${result.y}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
+            output: `Clicked ${result.button} (x${result.count || 1}) at ${result.x},${result.y}${result.background ? ` in background (${result.app || args.app})` : ''}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || 'image/png' }] : [],
           };
         }
@@ -1184,6 +1267,7 @@ export function createComputerTool({ computer }) {
           if (!clicks) throw new ToolError('bad_arguments', 'scroll needs a non-zero clicks value.');
           const result = await computer.scroll({
             app: args.app,
+            background: Boolean(args.background),
             cell: args.cell,
             nx: args.nx,
             ny: args.ny,
@@ -1203,7 +1287,7 @@ export function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: formatStepSummary({ ...args, clicks }),
-            output: `Scrolled ${result.horizontal ? 'horizontally' : 'vertically'} ${Math.abs(result.clicks)} wheel steps.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
+            output: `Scrolled ${result.horizontal ? 'horizontally' : 'vertically'} ${Math.abs(result.clicks)} wheel steps${result.background ? ` in background (${result.app || args.app})` : ''}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || 'image/png' }] : [],
           };
         }
@@ -1213,6 +1297,7 @@ export function createComputerTool({ computer }) {
           if (text.length > 10_000) throw new ToolError('too_long', 'Text is limited to 10000 characters per action.');
           const result = await computer.type(text, {
             app: args.app,
+            background: Boolean(args.background),
             charDelayMs: args.charDelayMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -1226,7 +1311,7 @@ export function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: `Typed ${result.characters} characters`,
-            output: `Typed ${result.characters} characters.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
+            output: `Typed ${result.characters} characters${result.background ? ` in background (${result.app || args.app})` : ''}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || 'image/png' }] : [],
           };
         }
@@ -1235,6 +1320,7 @@ export function createComputerTool({ computer }) {
           if (!keys) throw new ToolError('bad_arguments', 'key needs a key or combination.');
           const result = await computer.key(keys, {
             app: args.app,
+            background: Boolean(args.background),
             holdMs: args.holdMs,
             screenshotAfter: Boolean(args.screenshotAfter),
             screenshotDelayMs: args.screenshotDelayMs,
@@ -1248,7 +1334,7 @@ export function createComputerTool({ computer }) {
           const shot = result.screenshot;
           return {
             title: `Pressed ${result.keys}`,
-            output: `Pressed ${result.keys}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
+            output: `Pressed ${result.keys}${result.background ? ` in background (${result.app || args.app})` : ''}.${shot ? ` ${formatResolutionLine(shot)}` : ''}`,
             images: shot?.dataUrl ? [{ dataUrl: shot.dataUrl, mediaType: shot.mediaType || 'image/png' }] : [],
           };
         }
@@ -1260,6 +1346,7 @@ export function createComputerTool({ computer }) {
           }
           const result = await computer.drag({
             app: args.app,
+            background: Boolean(args.background),
             button: args.button || 'left',
             fromCell: args.fromCell,
             fromNx: args.fromNx,
@@ -1291,6 +1378,7 @@ export function createComputerTool({ computer }) {
         case 'gesture': {
           const result = await computer.gesture({
             app: args.app,
+            background: Boolean(args.background),
             points: args.points,
             button: args.button || 'left',
             holdButton: args.holdButton,
@@ -1314,6 +1402,7 @@ export function createComputerTool({ computer }) {
         case 'swipe': {
           const result = await computer.swipe({
             app: args.app,
+            background: Boolean(args.background),
             direction: args.direction,
             distance: args.distance,
             durationMs: args.durationMs,

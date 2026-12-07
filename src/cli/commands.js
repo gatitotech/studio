@@ -18,6 +18,12 @@ import { progressBar, roundedBox } from './tui/render.js';
 import { runInteractiveLogin } from './tui/login.js';
 import { readClipboard } from './clipboard.js';
 import { formatDuration, formatTokens, plural } from '../shared/util.js';
+import {
+  formatCreds,
+  formatPassCost,
+  formatPassRemaining,
+  PASS_EXPIRY_WARNING_MS,
+} from '../shared/credsConfig.js';
 import { CLIENT_VERSION } from '../shared/protocol.js';
 import { checkForUpdate, downloadUpdate, installTarball, formatUpdateNotice } from './update.js';
 
@@ -499,12 +505,27 @@ export async function runModels() {
   for (const model of payload.data) {
     const active = model.id === config.defaultModel;
     const marker = active ? s.fg('accent', GLYPHS.active) : s.fg('faint', GLYPHS.pending);
+    const passCost = Math.max(0, Math.trunc(Number(model.passCost ?? 0)));
+    const activePass = model.activePass && Number(model.activePass.unlockedUntil) > Date.now()
+      ? model.activePass
+      : null;
+    const passRem = activePass ? Math.max(0, Number(activePass.unlockedUntil) - Date.now()) : 0;
+    const costBadge = passCost === 0
+      ? s.pill('success', 'successBg', 'Free')
+      : s.pill('muted', 'surface2', formatPassCost(passCost));
+    const passBadge = passRem > 0
+      ? s.pill(
+        passRem < PASS_EXPIRY_WARNING_MS ? 'warning' : 'success',
+        passRem < PASS_EXPIRY_WARNING_MS ? 'warningBg' : 'successBg',
+        `Active · ${formatPassRemaining(passRem)}`,
+      )
+      : '';
     const badges = [
+      costBadge,
+      passBadge,
       model.available ? '' : s.pill('warning', 'warningBg', `needs ${model.requiredPlan}`),
-      model.tools ? s.pill('muted', 'surface2', 'tools') : s.pill('faint', 'surface2', 'chat'),
-      model.vision ? s.pill('info', 'infoBg', 'vision') : '',
       model.reasoningLevels.length ? s.pill('accent2', 'accent2Bg', `think ${model.reasoningLevels.join('/')}`) : '',
-      model.default ? s.pill('success', 'successBg', 'default') : '',
+      model.default ? s.pill('info', 'infoBg', 'default') : '',
     ].filter(Boolean).join(' ');
     const context = `${formatTokens(model.contextWindow)} ctx`;
     lines.push(`${marker} ${s.bold(s.fg(active ? 'accent' : 'text', padEndVisible(model.name, 16)))} ${s.fg('faint', context.padEnd(10))} ${badges}`);
@@ -533,39 +554,57 @@ export async function runUsage() {
   const config = loadConfig();
   const s = activeStyler(config.theme);
   const { client } = await ensureLogin({ config });
-  const report = await client.usage(30);
+  const [report, credsData] = await Promise.all([
+    client.usage(30),
+    client.creds().catch(() => null),
+  ]);
+  const creds = credsData || report.creds || {};
   const plan = (report.plan?.displayName || 'Free').replace(/^Gatita\s+/i, '');
-  printHeader('USAGE', plan.toUpperCase(), config.theme);
+  printHeader('CREDS', plan.toUpperCase(), config.theme);
   console.log();
   const lines = [];
-  for (const window of report.windows || []) {
-    const pct = Math.max(0, Math.min(100, Number(window.percent) || 0));
-    const barColor = pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : 'accent';
-    const bar = progressBar(pct, 24, s, barColor);
-    const reset = window.resetAt ? `resets in ${formatDuration(Math.max(0, window.resetAt - Date.now()), { compact: true })}` : 'no reset scheduled';
-    lines.push(`${s.bold(s.fg('text', window.label.padEnd(8)))} ${bar}  ${s.fg('text', formatTokens(window.used))} ${s.fg('faint', '/')} ${s.fg('muted', formatTokens(window.limit))}`);
-    lines.push(`         ${s.fg('faint', `${pct.toFixed(pct < 10 ? 1 : 0)}% used · ${reset}`)}`);
+  const bal = Math.max(0, Math.trunc(Number(creds.balance || 0)));
+  const maxBal = Math.max(50, Math.trunc(Number(creds.maxBalance || 5000)));
+  const dailyGrant = Number(creds.dailyGrant || report.plan?.dailyCreds || 5);
+  const monthlyGrant = Number(creds.monthlyGrant || report.plan?.monthlyCreds || 0);
+  lines.push(`${s.bold(s.fg('accent', formatCreds(bal)))}  ${s.fg('faint', `/ ${maxBal.toLocaleString()} cap · +${dailyGrant}/day${monthlyGrant > 0 ? ` · +${monthlyGrant}/mo` : ''}`)}`);
+  if (creds.canClaimDaily) {
+    lines.push(s.fg('success', `Daily Creds ready: +${dailyGrant} Creds (use /claim in TUI or gst claim)`));
+  } else if (creds.atCap) {
+    lines.push(s.fg('warning', `Balance is at the ${maxBal.toLocaleString()} Creds cap.`));
+  } else if (creds.nextDailyClaimAt) {
+    lines.push(s.fg('faint', `Daily Creds claimed today · resets in ${formatDuration(Math.max(0, creds.nextDailyClaimAt - Date.now()), { compact: true })}`));
   }
-  if (report.bankedResets?.count > 0) {
-    lines.push('');
-    lines.push(`${s.fg('accent', GLYPHS.diamond)} ${s.fg('text', `${report.bankedResets.count} banked reset${report.bankedResets.count === 1 ? '' : 's'} available`)} ${s.fg('faint', '· use /reset in the TUI')}`);
-  }
+
+  const activePasses = (creds.activePasses || []).filter((p) => Number(p.unlockedUntil) > Date.now());
   lines.push('');
-  lines.push(s.fg('muted', `Last 30 days: ${formatTokens(report.totals.tokens)} tokens across ${plural(report.totals.requests, 'request')}.`));
-  const models = (report.models || []).slice(0, 8);
-  if (models.length) {
-    const topTokens = Math.max(1, ...models.map((m) => Number(m.tokens) || 0));
+  lines.push(s.fg('muted', 'Active 1-hour passes'));
+  if (activePasses.length) {
+    for (const p of activePasses) {
+      const rem = Math.max(0, Number(p.unlockedUntil) - Date.now());
+      const color = rem < PASS_EXPIRY_WARNING_MS ? 'warning' : 'success';
+      lines.push(`  ${s.fg(color, '●')} ${s.fg('text', p.modelId.padEnd(18))} ${s.fg(color, `Active · ${formatPassRemaining(rem)}`)}`);
+    }
+  } else {
+    lines.push(`  ${s.fg('faint', 'None active (Gatita Light is always free)')}`);
+  }
+
+  const txs = (credsData?.transactions || report.transactions || []).slice(0, 8);
+  if (txs.length) {
     lines.push('');
-    for (const model of models) {
-      const share = Math.round(((Number(model.tokens) || 0) / topTokens) * 100);
-      lines.push(`  ${s.fg('text', model.modelId.padEnd(16))} ${progressBar(share, 12, s, 'info')} ${s.fg('muted', formatTokens(model.tokens).padStart(7))}  ${s.fg('faint', plural(model.requests, 'request'))}`);
+    lines.push(s.fg('muted', 'Recent Creds activity'));
+    for (const tx of txs) {
+      const amt = Math.trunc(Number(tx.amount || 0));
+      const amtText = `${amt >= 0 ? '+' : ''}${amt}`.padStart(6);
+      lines.push(`  ${s.fg(amt >= 0 ? 'success' : 'muted', amtText)}  ${s.fg('text', tx.reason.replace(/_/g, ' ').padEnd(16))} ${s.fg('faint', tx.meta?.modelId || '')}`);
     }
   }
+
   if (stdout.isTTY) {
     const box = roundedBox({
       width: cliWidth(76),
       styler: s,
-      title: 'quota & history',
+      title: 'creds & passes',
       borderColor: 'border',
       lines,
     });
@@ -574,6 +613,14 @@ export async function runUsage() {
   } else {
     for (const line of lines) console.log(`  ${line}`);
   }
+}
+
+export async function runClaimCommand() {
+  const config = loadConfig();
+  const s = activeStyler(config.theme);
+  const { client } = await ensureLogin({ config });
+  const result = await client.claimDailyCreds();
+  console.log(`  ${s.fg('success', GLYPHS.checked)} Claimed +${result.credited} Creds! Balance: ${formatCreds(result.balance)}.`);
 }
 
 export async function runDoctorCommand({ config: providedConfig } = {}) {
@@ -684,7 +731,8 @@ export function printHelp({ includeServe = false } = {}) {
     ['gst login [--key]', 'interactive sign in (account or API key)'],
     ['gst logout', 'remove the saved session'],
     ['gst models', 'list available Gatita models'],
-    ['gst usage', 'show token quota and 30-day usage'],
+    ['gst usage', 'show Creds balance, active passes, and activity'],
+    ['gst claim', 'claim your daily UTC Creds'],
     ['', ''],
     [s.bold(s.fg('accent', 'WORKSPACE & TOOLS')), ''],
     ['gst mcp', 'list connected MCP servers'],
@@ -759,11 +807,76 @@ export async function runUpdate() {
   }
 }
 
+export async function runAdminCliCommand(rest = []) {
+  const { config, client } = requireAuthedClient();
+  const s = activeStyler(config.theme);
+  const parts = Array.isArray(rest) ? rest.slice() : [];
+  const sub = String(parts.shift() || '').toLowerCase();
+
+  if (sub === 'grants' || sub === 'history' || sub === 'log') {
+    const data = await client.adminListCredGrants({ limit: 30 });
+    const rows = data?.data || [];
+    if (!rows.length) {
+      console.log(s.fg('muted', 'No admin Creds grants recorded yet.'));
+      return;
+    }
+    for (const entry of rows) {
+      const when = entry.createdAt ? new Date(entry.createdAt).toISOString().slice(0, 19).replace('T', ' ') : '';
+      const who = entry.email || `user:${entry.userId}`;
+      const amt = entry.amount >= 0 ? `+${entry.amount}` : `${entry.amount}`;
+      const aud = entry.audience ? ` [${entry.audience}]` : '';
+      const why = entry.note ? ` · ${entry.note}` : '';
+      console.log(`${s.fg('faint', when)}  ${s.fg('success', amt.padStart(6))} Creds  ${s.fg('text', who)}${s.fg('muted', `${aud}${why}`)}`);
+    }
+    return;
+  }
+
+  if (sub === 'grant' || sub === 'grant-creds' || sub === 'creds' || sub === 'give') {
+    const target = String(parts.shift() || '').trim().toLowerCase();
+    const amount = Math.trunc(Number(parts.shift()));
+    const reason = parts.join(' ').trim();
+    const validAudiences = new Set(['all', 'paid', 'free', 'plus', 'pro']);
+    if (!target || !Number.isFinite(amount) || amount < 1) {
+      console.error('Usage: gatita-studio admin grant <email|all|paid|free|plus|pro> <amount> [reason]');
+      process.exitCode = 1;
+      return;
+    }
+    const payload = validAudiences.has(target)
+      ? { audience: target, amount, reason }
+      : target.includes('@')
+        ? { email: target, amount, reason }
+        : Number.isSafeInteger(Number(target)) && Number(target) > 0
+          ? { userId: Number(target), amount, reason }
+          : null;
+    if (!payload) {
+      console.error('Target must be an email, numeric userId, or audience (all | paid | free | plus | pro).');
+      process.exitCode = 1;
+      return;
+    }
+    const result = await client.adminGrantCreds(payload);
+    if (payload.audience) {
+      const count = result?.creditedRecipients ?? result?.recipients ?? 0;
+      const skipped = result?.skippedAtCap ? ` (${result.skippedAtCap} already at cap)` : '';
+      console.log(`${s.fg('success', GLYPHS.checked)} Granted +${amount} Creds (${result?.totalCredited ?? 0} total) across ${count} ${payload.audience} account${count === 1 ? '' : 's'}${skipped}.`);
+    } else {
+      const cap = result?.capped ? ` (capped at ${result.maxBalance})` : '';
+      console.log(`${s.fg('success', GLYPHS.checked)} Granted +${result?.credited ?? amount} Creds to ${result?.email || target}${cap}. Balance: ${formatCreds(result?.balance ?? 0)}.`);
+    }
+    return;
+  }
+
+  console.log('Usage:');
+  console.log('  gatita-studio admin grant <email|userId|all|paid|free|plus|pro> <amount> [reason]');
+  console.log('  gatita-studio admin grants');
+}
+
 export async function runCliCommand(command, rest = []) {
   if (command === 'login') return runLogin(rest);
   if (command === 'logout') return runLogout();
   if (command === 'models') return runModels();
-  if (command === 'usage') return runUsage();
+  if (command === 'usage' || command === 'creds') return runUsage();
+  if (command === 'claim') return runClaimCommand();
+  if (command === 'admin') return runAdminCliCommand(rest);
   if (command === 'update') return runUpdate();
   if (command === 'mcp') return runMcpCommand(rest);
   if (command === 'skills') return runSkillsCommand();

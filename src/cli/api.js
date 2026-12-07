@@ -54,9 +54,10 @@ function parseSseBlock(block) {
   }
 }
 
-export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', timeoutMs = 30_000, chatTimeoutMs = 180_000, fetchImpl } = {}) {
+export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', clientType = 'cli', timeoutMs = 30_000, chatTimeoutMs = 180_000, fetchImpl } = {}) {
   const baseUrl = String(serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, '');
   const fetchFn = fetchImpl || fetch;
+  const normalizedClientType = clientType === 'desktop' ? 'desktop' : 'cli';
   let activeChatTimeoutMs = chatTimeoutMs;
 
   const client = {
@@ -83,6 +84,7 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
           accept: 'application/json',
           'user-agent': USER_AGENT,
           'x-gatita-client': CLIENT_VERSION,
+          'x-gatita-client-type': normalizedClientType,
           'x-request-id': requestId,
           ...headers,
         };
@@ -143,28 +145,34 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
       return client.request(`/usage?days=${encodeURIComponent(days)}`, options);
     },
 
-    usageResets(options) {
-      return client.request('/usage/resets', options);
+    creds(options) {
+      return client.request('/creds', options);
     },
 
-    consumeReset(options) {
-      return client.request('/usage/reset', { method: 'POST', body: {}, ...options });
+    passes(options) {
+      return client.request('/passes', options);
     },
 
-    adminGrantResets({ email, userId, audience, count = 1, reason = '' } = {}, options = {}) {
-      const body = { count, reason };
+    unlockPass(modelId, options = {}) {
+      return client.request('/passes/unlock', { method: 'POST', body: { modelId }, ...options });
+    },
+
+    claimDailyCreds(options = {}) {
+      return client.request('/creds/daily-claim', { method: 'POST', body: {}, ...options });
+    },
+
+    adminGrantCreds({ email, userId, audience, amount, reason = '', referenceId = null } = {}, options = {}) {
+      const body = { amount, reason };
       if (audience) body.audience = audience;
       if (email) body.email = email;
       if (userId != null) body.userId = userId;
-      return client.request('/admin/banked-resets', { method: 'POST', body, ...options });
+      if (referenceId) body.referenceId = referenceId;
+      return client.request('/admin/creds/grant', { method: 'POST', body, ...options });
     },
 
-    adminCreateReset({ audience = 'all', reason = '' } = {}, options = {}) {
-      return client.request('/admin/resets', { method: 'POST', body: { audience, reason }, ...options });
-    },
-
-    adminListResets(options) {
-      return client.request('/admin/resets', options);
+    adminListCredGrants({ limit = 30 } = {}, options = {}) {
+      const query = limit ? `?limit=${encodeURIComponent(limit)}` : '';
+      return client.request(`/admin/creds/grants${query}`, options);
     },
 
     models(options) {
@@ -210,6 +218,7 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
             authorization: client.token ? `Bearer ${client.token}` : '',
             'user-agent': USER_AGENT,
             'x-gatita-client': CLIENT_VERSION,
+            'x-gatita-client-type': normalizedClientType,
             'x-request-id': requestId,
           },
           body: JSON.stringify(bodyPayload),
@@ -312,18 +321,18 @@ export function createApiClient({ serverUrl = DEFAULT_SERVER_URL, token = '', ti
       return { text, reasoning: reasoningText, toolCalls, usage, done, requestId };
     },
 
-    streamChat({ messages, tools = [], model, reasoning = 'off', maxTokens, sessionId, signal, timeoutMs, onEvent = () => {} }) {
+    streamChat({ messages, tools = [], model, reasoning = 'off', maxTokens, sessionId, autoUnlock = false, signal, timeoutMs, onEvent = () => {} }) {
       return client.streamEndpoint(
         '/chat/completions',
-        { messages, tools, model, reasoning, maxTokens, sessionId },
+        { messages, tools, model, reasoning, maxTokens, sessionId, ...(autoUnlock ? { autoUnlock: true } : {}) },
         { signal, timeoutMs, onEvent, requestPrefix: 'chat' },
       );
     },
 
-    streamComputerChat({ messages, tools = [], reasoning, maxTokens, sessionId, context, signal, timeoutMs, onEvent = () => {} }) {
+    streamComputerChat({ messages, tools = [], reasoning, maxTokens, sessionId, context, autoUnlock = false, signal, timeoutMs, onEvent = () => {} }) {
       return client.streamEndpoint(
         '/computer/completions',
-        { messages, tools, reasoning, maxTokens, sessionId, context },
+        { messages, tools, reasoning, maxTokens, sessionId, context, ...(autoUnlock ? { autoUnlock: true } : {}) },
         { signal, timeoutMs, onEvent, requestPrefix: 'cu' },
       );
     },

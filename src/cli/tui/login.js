@@ -515,14 +515,12 @@ export class LoginView {
     }
     lines.push('');
 
-    const windows = payload?.quota?.windows || [];
-    if (windows.length) {
-      const win = windows[0];
-      const pct = Math.max(0, Math.min(100, Number(win.percent) || 0));
-      const barW = Math.max(10, Math.min(26, cardInner - 22));
-      const color = pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : 'accent';
-      const remaining = `${formatTokens(win.remaining)} left`;
-      lines.push(centerVisible(`${s.fg('faint', String(win.shortLabel || win.label || 'quota').toLowerCase())}  ${progressBar(pct, barW, s, color)}  ${s.fg('muted', remaining)}`, cardInner));
+    const creds = payload?.creds;
+    if (creds && creds.balance !== undefined) {
+      const bal = Math.trunc(Number(creds.balance) || 0);
+      const maxBal = Math.trunc(Number(creds.maxBalance) || 5000);
+      const claimHint = creds.canClaimDaily ? ` · +${creds.dailyGrant} daily ready` : '';
+      lines.push(centerVisible(`${s.fg('accent', '◈')}  ${s.bold(s.fg('text', `${bal.toLocaleString()} Creds`))}  ${s.fg('faint', `(max ${maxBal.toLocaleString()}${claimHint})`)}`, cardInner));
       lines.push('');
     }
 

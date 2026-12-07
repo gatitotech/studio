@@ -31,7 +31,8 @@ export function chatTimeoutMsFromConfig(config) {
 
 export const CONFIG_DEFAULTS = {
   serverUrl: DEFAULT_SERVER_URL,
-  defaultModel: 'gatita-fast',
+  defaultModel: 'gatita-light',
+  autoUnlockModels: false,
   reasoning: 'off',
   theme: 'dark',
   animations: true,

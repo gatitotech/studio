@@ -20,7 +20,7 @@ Gatita Studio (`gst`) is the open-source terminal **client** for Gatita. Open it
 
 It reads your codebase, edits files, runs shell commands, searches the web, connects to local MCP servers, and asks before doing anything risky. Every chat stays on your machine in SQLite, and everything runs on the Gatita account you already have.
 
-> This repository is the client only. It does **not** include a hosted inference service or the server-side control plane. Forks are welcome under GPL-3.0-only, though hosted API access and quotas remain managed by Gatita.
+> This repository is the client only. It does **not** include a hosted inference service or the server-side control plane. Forks are welcome under GPL-3.0-only, though hosted API access and Creds remain managed by Gatita.
 
 ![Gatita Studio welcome screen](./assets/screenshots/welcome.png)
 
@@ -98,7 +98,7 @@ Hit `Ctrl+P` (or click **Palette** in the bottom-right corner) to open a clean, 
 Everything in the top bar is clickable too:
 - Click the **working directory** pill (`D:\projects\acme-api ▾`, or run `/cwd`) to see the full path, copy it, or jump to another folder.
 - Click your **plan badge** (`PRO`, `PLUS`, or `FREE`) to open your plan page at [gatita.tech/api#plan](https://gatita.tech/api#plan).
-- Click the **model**, **quota**, **settings**, or **ctx** meter to inspect or switch them on the spot.
+- Click the **model**, **Creds**, **settings**, or **ctx** meter to inspect or switch them on the spot.
 
 ![Categorized Command Palette](./assets/screenshots/command-palette.png)
 
@@ -126,18 +126,20 @@ She'll keep iterating across edits and test runs until the goal is done or she g
 
 ---
 
-## Models & Plans
+## Models, Creds & Plans
 
-Switch models anytime with `/model` or by clicking the model button in the top bar.
+Switch models anytime with `/model` or by clicking the model button in the top bar. Paid models unlock via **1-hour unlimited passes** paid with integer **Creds** (no per-message billing or rolling token bars).
 
-| Model | Best for | Tools | Vision | Reasoning | Context |
-| --- | --- | --- | --- | --- | --- |
-| `gatita-aura` *(default)* | Everyday coding, fast edits, tool use, and screenshots | Yes | Yes | `off` / `low` / `max` | 2M |
-| `gatita-genesis` | Architecture, deep reasoning, and long-context writing | Yes | Yes | `off` / `low` / `max` | 2M |
-| `gatita-valor` | Heavy coding agent work and automated refactors | Yes | Yes | `off` | 2M |
-| `kimi-k3.1-pro` | Intensive multi-file engineering with deep reasoning | Yes | Yes | `off` / `low` / `max` | 1M |
+| Model | Pass Cost (1 hour) | Best for | Tools | Vision | Reasoning | Context |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gatita-light` *(default)* | **Free (`0`)** | Quick, small tasks; always unlocked even at `0` Creds | Yes | Yes | `off` / `low` / `max` | 2M |
+| `gatita-aura` | **1 Cred / hr** | Everyday coding, fast edits, tool use, and screenshots | Yes | Yes | `off` / `low` / `max` | 2M |
+| `gatita-valor` | **2 Creds / hr** | Heavy coding agent work and automated refactors | Yes | Yes | `off` | 2M |
+| `gatita-genesis` | **5 Creds / hr** | Architecture, deep reasoning, and long-context writing | Yes | Yes | `off` / `low` / `max` | 2M |
+| `kimi-k3.1-pro` | **8 Creds / hr** | Intensive multi-file engineering with deep reasoning | Yes | Yes | `off` / `low` / `max` | 1M |
+| `gatita-orion` | **10 Creds / hr** | Frontend design, creativity, and complex reasoning | Yes | Yes | `off` / `low` / `max` | 2M |
 
-> Reasoning levels (`low` / `max`) are available on paid plans. Free accounts use rolling 5-hour and 24-hour windows; **Gatita Plus** and **Gatita Pro** use 7-day rolling windows. Run `/usage` to check remaining capacity, or `/reset` if you have a banked reset ready.
+> New accounts start with **50 free Creds**. **Free** accounts claim `+5` Creds daily (UTC); **Gatita Plus** (`$1.99/mo`) receives `+400` Creds monthly and `+15` daily; **Gatita Pro** (`$2.99/mo`) receives `+1,000` Creds monthly and `+30` daily (capped at `5,000` Creds). Reasoning levels (`low` / `max`) are included on Plus and Pro. Run `/creds` (or `/usage`) to check your balance and active 1-hour passes, and `/claim` to collect your daily UTC Creds.
 
 ---
 
@@ -169,7 +171,7 @@ Gatita Studio supports full mouse interaction (click, hover, wheel scroll, drag-
 
 - **Navigation & chats**: `/new`, `/chats`, `/rename`, `/delete`, `/folders`, `/folder <name>`, `/cwd`, `/palette`
 - **Workflow & context**: `/plan`, `/build`, `/goal <task>`, `/compact`, `/clear`, `/init`, `/image <path>`, `/copy`
-- **Model & account**: `/model`, `/reasoning off|low|max`, `/thinking on|off`, `/usage`, `/reset`, `/login`, `/logout`
+- **Model & account**: `/model`, `/reasoning off|low|max`, `/thinking on|off`, `/creds` (`/usage`), `/claim`, `/login`, `/logout`
 - **Customization & tools**: `/theme dark|paper|midnight|ember`, `/sound on|off`, `/permissions`, `/skills`, `/mcp`, `/plugins`, `/computer on|off|status`, `/settings`, `/details`
 - **Maintenance**: `/update`, `/version`, `/help`, `/quit`
 
@@ -179,7 +181,8 @@ Gatita Studio supports full mouse interaction (click, hover, wheel scroll, drag-
 gst                     launch the full-screen app
 gst login / logout      sign in or clear the saved session
 gst models              list models available on your plan
-gst usage               check rolling token windows
+gst usage / creds       show Creds balance, active passes, and activity
+gst claim               claim your daily UTC Creds
 gst mcp                 list configured MCP servers and tools
 gst mcp discover        scan localhost for running MCP servers
 gst mcp add <name>      add an MCP server (--url or --command)

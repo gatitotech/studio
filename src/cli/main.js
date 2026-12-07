@@ -8,6 +8,9 @@ const CLIENT_COMMANDS = new Set([
   'logout',
   'models',
   'usage',
+  'creds',
+  'claim',
+  'admin',
   'mcp',
   'skills',
   'update',
@@ -45,7 +48,7 @@ export async function runClient(argv = process.argv.slice(2)) {
     await runDoctorCommand();
     return;
   }
-  if (command === 'login' || command === 'logout' || command === 'models' || command === 'usage' || command === 'update' || command === 'mcp' || command === 'skills') {
+  if (command === 'login' || command === 'logout' || command === 'models' || command === 'usage' || command === 'creds' || command === 'claim' || command === 'admin' || command === 'update' || command === 'mcp' || command === 'skills') {
     const { runCliCommand } = await import('./commands.js');
     await runCliCommand(command, rest);
     return;

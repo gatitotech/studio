@@ -53,6 +53,10 @@ public static class GatitaInput {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
@@ -166,6 +170,115 @@ public static class GatitaInput {
         if (hwnd == IntPtr.Zero) return;
         if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
         SetForegroundWindow(hwnd);
+    }
+
+    public static int[] GetHandleRect(IntPtr hwnd) {
+        RECT r;
+        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out r)) {
+            return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
+        }
+        return null;
+    }
+
+    public static bool CaptureHandleToBitmap(IntPtr hwnd, System.Drawing.Bitmap bmp) {
+        if (hwnd == IntPtr.Zero || bmp == null) return false;
+        using (var g = System.Drawing.Graphics.FromImage(bmp)) {
+            IntPtr hdc = g.GetHdc();
+            try {
+                // PW_RENDERFULLCONTENT = 2 captures DWM-composited/GPU windows even behind other windows
+                if (PrintWindow(hwnd, hdc, 2)) return true;
+                return PrintWindow(hwnd, hdc, 0);
+            } finally {
+                g.ReleaseHdc(hdc);
+            }
+        }
+    }
+
+    private static IntPtr MakeLParam(int lo, int hi) {
+        return (IntPtr)(((hi & 0xFFFF) << 16) | (lo & 0xFFFF));
+    }
+
+    private static IntPtr ResolveDeepestChild(IntPtr root, int screenX, int screenY, out POINT clientPt) {
+        IntPtr cur = root;
+        clientPt = new POINT { X = screenX, Y = screenY };
+        ScreenToClient(cur, ref clientPt);
+        for (int depth = 0; depth < 12; depth++) {
+            POINT p = new POINT { X = screenX, Y = screenY };
+            ScreenToClient(cur, ref p);
+            IntPtr child = ChildWindowFromPointEx(cur, p, 0x0001 | 0x0002); // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED
+            if (child == IntPtr.Zero || child == cur) {
+                clientPt = p;
+                break;
+            }
+            cur = child;
+        }
+        return cur;
+    }
+
+    public static void BackgroundClick(IntPtr root, int screenX, int screenY, string button, int count) {
+        POINT pt;
+        IntPtr target = ResolveDeepestChild(root, screenX, screenY, out pt);
+        IntPtr lp = MakeLParam(pt.X, pt.Y);
+        string b = (button ?? "left").ToLowerInvariant();
+        uint downMsg = b == "right" ? 0x0204u : (b == "middle" ? 0x0207u : 0x0201u);
+        uint upMsg = b == "right" ? 0x0205u : (b == "middle" ? 0x0208u : 0x0202u);
+        IntPtr wpDown = b == "right" ? (IntPtr)0x0002 : (b == "middle" ? (IntPtr)0x0010 : (IntPtr)0x0001);
+        int times = Math.Max(1, Math.Min(3, count));
+        PostMessage(target, 0x0200u, IntPtr.Zero, lp); // WM_MOUSEMOVE
+        Thread.Sleep(20);
+        for (int i = 0; i < times; i++) {
+            PostMessage(target, downMsg, wpDown, lp);
+            Thread.Sleep(28);
+            PostMessage(target, upMsg, IntPtr.Zero, lp);
+            if (i + 1 < times) Thread.Sleep(45);
+        }
+    }
+
+    public static void BackgroundScroll(IntPtr root, int screenX, int screenY, int clicks, bool horizontal) {
+        POINT pt;
+        IntPtr target = ResolveDeepestChild(root, screenX, screenY, out pt);
+        IntPtr lp = MakeLParam(screenX, screenY); // WM_MOUSEWHEEL uses screen coords in lParam
+        IntPtr wp = (IntPtr)(((clicks * 120) & 0xFFFF) << 16);
+        PostMessage(target, horizontal ? 0x020Eu : 0x020Au, wp, lp);
+    }
+
+    public static void BackgroundType(IntPtr root, string text, int charDelayMs) {
+        if (string.IsNullOrEmpty(text)) return;
+        int delay = Math.Max(0, Math.Min(50, charDelayMs));
+        foreach (char ch in text) {
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                PostMessage(root, 0x0100u, (IntPtr)0x0D, IntPtr.Zero);
+                Thread.Sleep(8);
+                PostMessage(root, 0x0101u, (IntPtr)0x0D, IntPtr.Zero);
+            } else {
+                PostMessage(root, 0x0102u, (IntPtr)(int)ch, IntPtr.Zero); // WM_CHAR
+            }
+            if (delay > 0) Thread.Sleep(delay);
+        }
+    }
+
+    public static void BackgroundKey(IntPtr root, string combo, int holdMs) {
+        string[] parts = (combo ?? "").Split('+');
+        var vks = new List<ushort>();
+        foreach (string part in parts) {
+            string p = part.Trim();
+            if (p.Length > 0) vks.Add(ResolveVk(p));
+        }
+        if (vks.Count == 0) throw new ArgumentException("Empty key combo.");
+        int hold = Math.Max(20, Math.Min(3000, holdMs));
+        for (int i = 0; i < vks.Count - 1; i++) {
+            PostMessage(root, 0x0100u, (IntPtr)vks[i], IntPtr.Zero);
+            Thread.Sleep(15);
+        }
+        ushort mainVk = vks[vks.Count - 1];
+        PostMessage(root, 0x0100u, (IntPtr)mainVk, IntPtr.Zero);
+        Thread.Sleep(hold);
+        PostMessage(root, 0x0101u, (IntPtr)mainVk, IntPtr.Zero);
+        for (int i = vks.Count - 2; i >= 0; i--) {
+            Thread.Sleep(15);
+            PostMessage(root, 0x0101u, (IntPtr)vks[i], IntPtr.Zero);
+        }
     }
 
     public static void Move(int x, int y) {
@@ -579,11 +692,42 @@ function Save-OptimalImage($bitmap, $outputPath) {
   return @{ path = $outputPath; mediaType = 'image/png' }
 }
 
+function Find-AppProcess([string]$appName) {
+  $query = ($appName ?? '').Trim()
+  if (-not $query) { return $null }
+  $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero }
+  $match = $procs | Where-Object { $_.ProcessName -ieq $query -or $_.MainWindowTitle -ieq $query } | Select-Object -First 1
+  if (-not $match) {
+    $match = $procs | Where-Object { $_.ProcessName -ilike "*$query*" -or $_.MainWindowTitle -ilike "*$query*" } | Select-Object -First 1
+  }
+  return $match
+}
+
 function Invoke-Screenshot($shot) {
   $screens = [System.Windows.Forms.Screen]::AllScreens
   $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $targetAppInfo = $null
+  $targetHwnd = [IntPtr]::Zero
 
-  if ($shot.crop) {
+  if ($shot.app) {
+    $proc = Find-AppProcess ([string]$shot.app)
+    if (-not $proc) { throw "No open window found for application: $($shot.app)" }
+    $targetHwnd = $proc.MainWindowHandle
+    if ([GatitaInput]::IsIconic($targetHwnd)) {
+      throw "Window for $($proc.ProcessName) is minimized; restore or focus it first."
+    }
+    $rect = [GatitaInput]::GetHandleRect($targetHwnd)
+    if (-not $rect -or $rect[2] -lt 16 -or $rect[3] -lt 16) {
+      throw "Could not read window bounds for $($proc.ProcessName)."
+    }
+    $bounds = New-Object System.Drawing.Rectangle ($rect[0]), ($rect[1]), ($rect[2]), ($rect[3])
+    $targetAppInfo = @{
+      app = [string]$proc.ProcessName
+      pid = [int]$proc.Id
+      windowId = [long]$targetHwnd
+      title = [string]$proc.MainWindowTitle
+    }
+  } elseif ($shot.crop) {
     $bounds = New-Object System.Drawing.Rectangle ([int]$shot.crop.left), ([int]$shot.crop.top), ([int]$shot.crop.width), ([int]$shot.crop.height)
   } elseif ($null -ne $shot.monitor -and [int]$shot.monitor -ge 0 -and [int]$shot.monitor -lt $screens.Length) {
     $bounds = $screens[[int]$shot.monitor].Bounds
@@ -596,9 +740,15 @@ function Invoke-Screenshot($shot) {
   }
 
   $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
-  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-  $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-  $graphics.Dispose()
+  $capturedViaPrintWindow = $false
+  if ($targetHwnd -ne [IntPtr]::Zero) {
+    $capturedViaPrintWindow = [GatitaInput]::CaptureHandleToBitmap($targetHwnd, $bitmap)
+  }
+  if (-not $capturedViaPrintWindow) {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $graphics.Dispose()
+  }
 
   $maxWidth = 1920
   if ($null -ne $shot.maxWidth -and [int]$shot.maxWidth -ge 640 -and [int]$shot.maxWidth -le 2560) {
@@ -786,6 +936,9 @@ function Invoke-Screenshot($shot) {
     activeWindow = (Get-ActiveWindowInfo)
     monitors = (Get-MonitorsList)
   }
+  if ($targetAppInfo) {
+    $res.targetApp = $targetAppInfo
+  }
   $bitmap.Dispose()
   return $res
 }
@@ -951,6 +1104,22 @@ try {
         activeWindow = (Get-ActiveWindowInfo)
       }
     }
+    'check_permissions' {
+      Out-Json @{
+        ok = $true
+        platform = 'win32'
+        ready = $true
+        permissions = @{ screenRecording = $true; accessibility = $true }
+      }
+    }
+    'request_permissions' {
+      Out-Json @{
+        ok = $true
+        platform = 'win32'
+        ready = $true
+        permissions = @{ screenRecording = $true; accessibility = $true }
+      }
+    }
     'screenshot' {
       $res = Invoke-Screenshot $json
       Out-Json $res
@@ -969,52 +1138,84 @@ try {
       Out-Json @{ ok = $true; x = [int]$json.x; y = [int]$json.y }
     }
     'click' {
-      $savedPos = [System.Windows.Forms.Cursor]::Position
       $button = if ($json.button) { [string]$json.button } else { 'left' }
       $count = if ($null -ne $json.count) { [int]$json.count } elseif ($json.doubleClick) { 2 } else { 1 }
-      $clickX = $savedPos.X
-      $clickY = $savedPos.Y
-      try {
-        if ($null -ne $json.x -and $null -ne $json.y) {
-          $clickX = [int]$json.x
-          $clickY = [int]$json.y
-          [GatitaInput]::Move($clickX, $clickY)
-          Start-Sleep -Milliseconds 45
+      if ([bool]$json.background -and $json.app) {
+        $proc = Find-AppProcess ([string]$json.app)
+        if (-not $proc) { throw "Background target application not found: $($json.app)" }
+        $cx = if ($null -ne $json.x) { [int]$json.x } else { [System.Windows.Forms.Cursor]::Position.X }
+        $cy = if ($null -ne $json.y) { [int]$json.y } else { [System.Windows.Forms.Cursor]::Position.Y }
+        [GatitaInput]::BackgroundClick($proc.MainWindowHandle, $cx, $cy, $button, $count)
+        Out-Json @{ ok = $true; button = $button; count = $count; x = $cx; y = $cy; background = $true; app = [string]$proc.ProcessName }
+      } else {
+        $savedPos = [System.Windows.Forms.Cursor]::Position
+        $clickX = $savedPos.X
+        $clickY = $savedPos.Y
+        try {
+          if ($null -ne $json.x -and $null -ne $json.y) {
+            $clickX = [int]$json.x
+            $clickY = [int]$json.y
+            [GatitaInput]::Move($clickX, $clickY)
+            Start-Sleep -Milliseconds 45
+          }
+          [GatitaInput]::Click($button, $count)
+        } finally {
+          if ([bool]$json.preserveCursor) {
+            Start-Sleep -Milliseconds 12
+            [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+          }
         }
-        [GatitaInput]::Click($button, $count)
-      } finally {
-        if ([bool]$json.preserveCursor) {
-          Start-Sleep -Milliseconds 12
-          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
-        }
+        Out-Json @{ ok = $true; button = $button; count = $count; x = $clickX; y = $clickY }
       }
-      Out-Json @{ ok = $true; button = $button; count = $count; x = $clickX; y = $clickY }
     }
     'scroll' {
-      $savedPos = [System.Windows.Forms.Cursor]::Position
-      try {
-        if ($null -ne $json.x -and $null -ne $json.y) {
-          [GatitaInput]::Move([int]$json.x, [int]$json.y)
-          Start-Sleep -Milliseconds 35
+      if ([bool]$json.background -and $json.app) {
+        $proc = Find-AppProcess ([string]$json.app)
+        if (-not $proc) { throw "Background target application not found: $($json.app)" }
+        $cx = if ($null -ne $json.x) { [int]$json.x } else { [System.Windows.Forms.Cursor]::Position.X }
+        $cy = if ($null -ne $json.y) { [int]$json.y } else { [System.Windows.Forms.Cursor]::Position.Y }
+        [GatitaInput]::BackgroundScroll($proc.MainWindowHandle, $cx, $cy, [int]$json.clicks, [bool]$json.horizontal)
+        Out-Json @{ ok = $true; clicks = [int]$json.clicks; horizontal = [bool]$json.horizontal; background = $true; app = [string]$proc.ProcessName }
+      } else {
+        $savedPos = [System.Windows.Forms.Cursor]::Position
+        try {
+          if ($null -ne $json.x -and $null -ne $json.y) {
+            [GatitaInput]::Move([int]$json.x, [int]$json.y)
+            Start-Sleep -Milliseconds 35
+          }
+          [GatitaInput]::Scroll([int]$json.clicks, [bool]$json.horizontal)
+        } finally {
+          if ([bool]$json.preserveCursor) {
+            Start-Sleep -Milliseconds 12
+            [GatitaInput]::Move($savedPos.X, $savedPos.Y)
+          }
         }
-        [GatitaInput]::Scroll([int]$json.clicks, [bool]$json.horizontal)
-      } finally {
-        if ([bool]$json.preserveCursor) {
-          Start-Sleep -Milliseconds 12
-          [GatitaInput]::Move($savedPos.X, $savedPos.Y)
-        }
+        Out-Json @{ ok = $true; clicks = [int]$json.clicks; horizontal = [bool]$json.horizontal }
       }
-      Out-Json @{ ok = $true; clicks = [int]$json.clicks; horizontal = [bool]$json.horizontal }
     }
     'type' {
       $cd = if ($null -ne $json.charDelayMs) { [int]$json.charDelayMs } else { 6 }
-      [GatitaInput]::TypeText([string]$json.text, $cd)
-      Out-Json @{ ok = $true; characters = ([string]$json.text).Length }
+      if ([bool]$json.background -and $json.app) {
+        $proc = Find-AppProcess ([string]$json.app)
+        if (-not $proc) { throw "Background target application not found: $($json.app)" }
+        [GatitaInput]::BackgroundType($proc.MainWindowHandle, [string]$json.text, $cd)
+        Out-Json @{ ok = $true; characters = ([string]$json.text).Length; background = $true; app = [string]$proc.ProcessName }
+      } else {
+        [GatitaInput]::TypeText([string]$json.text, $cd)
+        Out-Json @{ ok = $true; characters = ([string]$json.text).Length }
+      }
     }
     'key' {
       $hold = if ($null -ne $json.holdMs) { [int]$json.holdMs } else { 35 }
-      [GatitaInput]::KeyCombo([string]$json.keys, $hold)
-      Out-Json @{ ok = $true; keys = [string]$json.keys }
+      if ([bool]$json.background -and $json.app) {
+        $proc = Find-AppProcess ([string]$json.app)
+        if (-not $proc) { throw "Background target application not found: $($json.app)" }
+        [GatitaInput]::BackgroundKey($proc.MainWindowHandle, [string]$json.keys, $hold)
+        Out-Json @{ ok = $true; keys = [string]$json.keys; background = $true; app = [string]$proc.ProcessName }
+      } else {
+        [GatitaInput]::KeyCombo([string]$json.keys, $hold)
+        Out-Json @{ ok = $true; keys = [string]$json.keys }
+      }
     }
     'drag' {
       $dur = if ($null -ne $json.durationMs) { [int]$json.durationMs } else { 320 }

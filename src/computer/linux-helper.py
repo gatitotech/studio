@@ -604,12 +604,114 @@ def capture_raw(raw_path, bounds, virtual_bounds, is_exact_region):
     raise RuntimeError('No Linux screenshot tool found. On X11 install scrot or maim; on Wayland install grim.')
 
 
+def find_app_window(app_name):
+    query = str(app_name or '').strip()
+    if not query:
+        return None
+    q_low = query.lower()
+    if session_type() == 'wayland' and shutil.which('hyprctl'):
+        rc, out, _ = run_cmd(['hyprctl', 'clients', '-j'])
+        if rc == 0:
+            try:
+                clients = json.loads(out)
+                for c in clients:
+                    cls = str(c.get('class') or '')
+                    title = str(c.get('title') or '')
+                    if q_low in cls.lower() or q_low in title.lower():
+                        at = c.get('at') or [0, 0]
+                        sz = c.get('size') or [0, 0]
+                        if int(sz[0]) >= 40 and int(sz[1]) >= 40:
+                            return {
+                                'app': cls or title,
+                                'pid': int(c.get('pid') or 0),
+                                'windowId': str(c.get('address') or ''),
+                                'title': title,
+                                'bounds': {'left': int(at[0]), 'top': int(at[1]), 'width': int(sz[0]), 'height': int(sz[1])},
+                            }
+            except Exception:
+                pass
+    if shutil.which('xdotool'):
+        rc, out, _ = run_cmd(['xdotool', 'search', '--onlyvisible', '--name', query])
+        wids = [w.strip() for w in out.splitlines() if w.strip()] if rc == 0 else []
+        if not wids:
+            rc, out, _ = run_cmd(['xdotool', 'search', '--onlyvisible', '--class', query])
+            wids = [w.strip() for w in out.splitlines() if w.strip()] if rc == 0 else []
+        for wid in wids:
+            rcg, g_out, _ = run_cmd(['xdotool', 'getwindowgeometry', '--shell', wid])
+            if rcg != 0:
+                continue
+            xm = re.search(r'X=(-?\d+)', g_out)
+            ym = re.search(r'Y=(-?\d+)', g_out)
+            wm = re.search(r'WIDTH=(\d+)', g_out)
+            hm = re.search(r'HEIGHT=(\d+)', g_out)
+            if xm and ym and wm and hm and int(wm.group(1)) >= 40 and int(hm.group(1)) >= 40:
+                _, wname, _ = run_cmd(['xdotool', 'getwindowname', wid])
+                return {
+                    'app': query,
+                    'pid': 0,
+                    'windowId': wid,
+                    'title': wname.strip(),
+                    'bounds': {
+                        'left': int(xm.group(1)),
+                        'top': int(ym.group(1)),
+                        'width': int(wm.group(1)),
+                        'height': int(hm.group(1)),
+                    },
+                }
+    return None
+
+
+def capture_window_raw(raw_path, wid):
+    if shutil.which('maim'):
+        rc, _, err = run_cmd(['maim', '-i', str(wid), raw_path])
+        if rc == 0 and os.path.exists(raw_path):
+            return True
+    if shutil.which('import'):
+        rc, _, err = run_cmd(['import', '-window', str(wid), raw_path])
+        if rc == 0 and os.path.exists(raw_path):
+            return True
+    return False
+
+
+def check_permissions():
+    sess = session_type()
+    if sess == 'wayland':
+        shot_tool = next((t for t in ('grim', 'gnome-screenshot') if shutil.which(t)), '')
+        inp_tool = next((t for t in ('ydotool', 'wtype', 'dotool', 'xdotool') if shutil.which(t)), '')
+        hint = 'Install grim and ydotool (or wtype) for Wayland computer control.'
+    else:
+        shot_tool = next((t for t in ('maim', 'scrot', 'import') if shutil.which(t)), '')
+        inp_tool = 'xdotool' if shutil.which('xdotool') else ''
+        hint = 'Install xdotool and maim (or scrot): sudo apt install xdotool maim'
+    return {
+        'ok': True,
+        'platform': 'linux',
+        'sessionType': sess,
+        'ready': bool(shot_tool and inp_tool),
+        'permissions': {
+            'screenRecording': bool(shot_tool),
+            'accessibility': bool(inp_tool),
+        },
+        'tools': {
+            'screenshot': shot_tool or None,
+            'input': inp_tool or None,
+        },
+        'hint': hint,
+    }
+
+
 def invoke_screenshot(shot):
     info = query_monitors()
     bounds = dict(info['primaryBounds'])
     is_crop = bool(shot.get('crop'))
+    target_app = None
 
-    if is_crop:
+    if shot.get('app'):
+        target_app = find_app_window(shot['app'])
+        if not target_app:
+            raise RuntimeError(f"No open window found for application: {shot['app']}")
+        bounds = dict(target_app['bounds'])
+    elif is_crop:
         c = shot['crop']
         bounds = {'left': int(c['left']), 'top': int(c['top']), 'width': int(c['width']), 'height': int(c['height'])}
     elif shot.get('monitor') is not None:
@@ -627,7 +729,10 @@ def invoke_screenshot(shot):
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     raw_path = f'{out_path}.raw.png'
     try:
-        already_cropped = capture_raw(raw_path, bounds, info['virtualBounds'], is_crop or shot.get('monitor') is not None)
+        if target_app and session_type() == 'x11' and target_app.get('windowId') and capture_window_raw(raw_path, target_app['windowId']):
+            already_cropped = True
+        else:
+            already_cropped = capture_raw(raw_path, bounds, info['virtualBounds'], is_crop or bool(target_app) or shot.get('monitor') is not None)
         vb = bounds if already_cropped else info['virtualBounds']
         max_w = int(shot.get('maxWidth') or 1920)
         max_w = max(640, min(2560, max_w))
@@ -652,7 +757,7 @@ def invoke_screenshot(shot):
                 raw_path, out_path, vb, bounds, max_w, cols, rows, draw_grid, show_cursor, cursor_pos, last_click, is_crop,
             )
 
-        return {
+        out_obj = {
             'ok': True,
             'platform': 'linux',
             'sessionType': session_type(),
@@ -673,6 +778,14 @@ def invoke_screenshot(shot):
             'activeWindow': query_active_window(),
             'monitors': info['monitors'],
         }
+        if target_app:
+            out_obj['targetApp'] = {
+                'app': target_app['app'],
+                'pid': target_app['pid'],
+                'windowId': target_app['windowId'],
+                'title': target_app['title'],
+            }
+        return out_obj
     finally:
         if os.path.exists(raw_path):
             try:
@@ -761,8 +874,27 @@ def can_query_cursor():
     return bool((session_type() == 'wayland' and shutil.which('hyprctl')) or shutil.which('xdotool'))
 
 
-def do_click(button, count, x=None, y=None, preserve_cursor=False):
+def resolve_bg_window(app_name, background):
+    if not background or not app_name:
+        return None
+    if session_type() == 'wayland':
+        raise RuntimeError('Wayland isolates background windows; use focus_app (or run under X11) to interact with this app.')
+    win = find_app_window(app_name)
+    if not win or not win.get('windowId'):
+        raise RuntimeError(f'Background target application not found: {app_name}')
+    return win
+
+
+def do_click(button, count, x=None, y=None, preserve_cursor=False, bg_win=None):
     backend = require_input_backend()
+    if bg_win and backend == 'xdotool':
+        times = max(1, min(3, int(count or 1)))
+        if x is not None and y is not None:
+            rx = max(0, int(x) - bg_win['bounds']['left'])
+            ry = max(0, int(y) - bg_win['bounds']['top'])
+            check_cmd(['xdotool', 'mousemove', '--window', str(bg_win['windowId']), str(rx), str(ry)])
+        check_cmd(['xdotool', 'click', '--window', str(bg_win['windowId']), '--repeat', str(times), '--delay', '55', btn_num(button)])
+        return
     saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
     try:
         if x is not None and y is not None:
@@ -864,10 +996,14 @@ def do_gesture(points, duration_ms, button='left', hold_button=True, preserve_cu
             restore_cursor(saved)
 
 
-def do_scroll(clicks, horizontal, x=None, y=None, preserve_cursor=False):
+def do_scroll(clicks, horizontal, x=None, y=None, preserve_cursor=False, bg_win=None):
     backend = require_input_backend()
     c = int(clicks or 0)
     if c == 0:
+        return
+    if bg_win and backend == 'xdotool':
+        btn = ('7' if c > 0 else '6') if horizontal else ('4' if c > 0 else '5')
+        check_cmd(['xdotool', 'click', '--window', str(bg_win['windowId']), '--repeat', str(abs(c)), btn])
         return
     saved = query_cursor() if (preserve_cursor and can_query_cursor()) else None
     try:
@@ -887,9 +1023,13 @@ def do_scroll(clicks, horizontal, x=None, y=None, preserve_cursor=False):
             restore_cursor(saved)
 
 
-def do_type(text, char_delay_ms):
+def do_type(text, char_delay_ms, bg_win=None):
     s = str(text or '')
     if not s:
+        return
+    if bg_win and shutil.which('xdotool'):
+        delay = max(0, min(50, int(char_delay_ms if char_delay_ms is not None else 6)))
+        check_cmd(['xdotool', 'type', '--window', str(bg_win['windowId']), '--clearmodifiers', '--delay', str(delay), '--', s])
         return
     if session_type() == 'wayland' and shutil.which('wtype'):
         check_cmd(['wtype', s])
@@ -902,7 +1042,7 @@ def do_type(text, char_delay_ms):
         check_cmd(['xdotool', 'type', '--clearmodifiers', '--delay', str(delay), '--', s])
 
 
-def do_key(keys, hold_ms):
+def do_key(keys, hold_ms, bg_win=None):
     parts = [p.strip() for p in str(keys or '').split('+') if p.strip()]
     if not parts:
         raise ValueError('Empty key combo.')
@@ -910,7 +1050,11 @@ def do_key(keys, hold_ms):
     if backend == 'ydotool':
         raise RuntimeError('Key combos on Wayland require xdotool (XWayland) or wtype.')
     mapped = '+'.join(map_x11_key(p) for p in parts)
-    check_cmd(['xdotool', 'key', '--clearmodifiers', '--delay', str(max(20, min(3000, int(hold_ms or 35)))), mapped])
+    cmd = ['xdotool', 'key']
+    if bg_win:
+        cmd.extend(['--window', str(bg_win['windowId'])])
+    cmd.extend(['--clearmodifiers', '--delay', str(max(20, min(3000, int(hold_ms or 35)))), mapped])
+    check_cmd(cmd)
 
 
 def list_apps():
@@ -1059,6 +1203,8 @@ def main():
                 'scale': info['monitors'][0].get('scale', 1.0),
                 'activeWindow': query_active_window(),
             }))
+        elif action in ('check_permissions', 'request_permissions'):
+            print(json.dumps(check_permissions()))
         elif action == 'screenshot':
             print(json.dumps(invoke_screenshot(payload)))
         elif action == 'list_apps':
@@ -1072,23 +1218,39 @@ def main():
             do_move(x, y)
             print(json.dumps({'ok': True, 'x': x, 'y': y}))
         elif action == 'click':
+            bg_win = resolve_bg_window(payload.get('app'), bool(payload.get('background')))
             btn = str(payload.get('button') or 'left')
             cnt = int(payload['count']) if payload.get('count') is not None else (2 if payload.get('doubleClick') else 1)
-            do_click(btn, cnt, payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')))
+            do_click(btn, cnt, payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')), bg_win)
             if payload.get('x') is not None and payload.get('y') is not None:
                 cx, cy = int(payload['x']), int(payload['y'])
             else:
                 cx, cy = query_cursor()
-            print(json.dumps({'ok': True, 'button': btn, 'count': cnt, 'x': cx, 'y': cy}))
+            res_obj = {'ok': True, 'button': btn, 'count': cnt, 'x': cx, 'y': cy}
+            if bg_win:
+                res_obj.update({'background': True, 'app': bg_win['app']})
+            print(json.dumps(res_obj))
         elif action == 'scroll':
-            do_scroll(payload.get('clicks'), bool(payload.get('horizontal')), payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')))
-            print(json.dumps({'ok': True, 'clicks': int(payload.get('clicks') or 0), 'horizontal': bool(payload.get('horizontal'))}))
+            bg_win = resolve_bg_window(payload.get('app'), bool(payload.get('background')))
+            do_scroll(payload.get('clicks'), bool(payload.get('horizontal')), payload.get('x'), payload.get('y'), bool(payload.get('preserveCursor')), bg_win)
+            res_obj = {'ok': True, 'clicks': int(payload.get('clicks') or 0), 'horizontal': bool(payload.get('horizontal'))}
+            if bg_win:
+                res_obj.update({'background': True, 'app': bg_win['app']})
+            print(json.dumps(res_obj))
         elif action == 'type':
-            do_type(payload.get('text'), payload.get('charDelayMs'))
-            print(json.dumps({'ok': True, 'characters': len(str(payload.get('text') or ''))}))
+            bg_win = resolve_bg_window(payload.get('app'), bool(payload.get('background')))
+            do_type(payload.get('text'), payload.get('charDelayMs'), bg_win)
+            res_obj = {'ok': True, 'characters': len(str(payload.get('text') or ''))}
+            if bg_win:
+                res_obj.update({'background': True, 'app': bg_win['app']})
+            print(json.dumps(res_obj))
         elif action == 'key':
-            do_key(payload.get('keys'), payload.get('holdMs'))
-            print(json.dumps({'ok': True, 'keys': str(payload.get('keys') or '')}))
+            bg_win = resolve_bg_window(payload.get('app'), bool(payload.get('background')))
+            do_key(payload.get('keys'), payload.get('holdMs'), bg_win)
+            res_obj = {'ok': True, 'keys': str(payload.get('keys') or '')}
+            if bg_win:
+                res_obj.update({'background': True, 'app': bg_win['app']})
+            print(json.dumps(res_obj))
         elif action == 'drag':
             do_drag(
                 int(payload['fromX']), int(payload['fromY']), int(payload['toX']), int(payload['toY']),

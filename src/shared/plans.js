@@ -1,4 +1,10 @@
 import { clamp } from './util.js';
+import {
+  getMaxCredsBalance,
+  getTierCredGrants,
+  PASS_DURATION_SECONDS,
+  SIGNUP_BONUS_CREDS,
+} from './credsConfig.js';
 
 export const PLAN_IDS = ['free', 'plus', 'pro'];
 export const DEFAULT_PLAN_ID = 'free';
@@ -30,6 +36,8 @@ const BASE_PLANS = {
     reasoning: false,
     deepResearch: false,
     priorityQueue: false,
+    monthlyCreds: getTierCredGrants('free').monthly,
+    dailyCreds: getTierCredGrants('free').daily,
     windows: [
       { ...WINDOW_DEFINITIONS.daily, tokens: 24_000_000 },
       { ...WINDOW_DEFINITIONS.five_hour, tokens: 10_000_000 },
@@ -45,6 +53,8 @@ const BASE_PLANS = {
     reasoning: true,
     deepResearch: true,
     priorityQueue: false,
+    monthlyCreds: getTierCredGrants('plus').monthly,
+    dailyCreds: getTierCredGrants('plus').daily,
     windows: [
       { ...WINDOW_DEFINITIONS.weekly, tokens: 360_000_000 },
     ],
@@ -59,6 +69,8 @@ const BASE_PLANS = {
     reasoning: true,
     deepResearch: true,
     priorityQueue: true,
+    monthlyCreds: getTierCredGrants('pro').monthly,
+    dailyCreds: getTierCredGrants('pro').daily,
     windows: [
       { ...WINDOW_DEFINITIONS.weekly, tokens: 720_000_000 },
     ],
@@ -125,6 +137,11 @@ export function serializePlan(planId, env = {}) {
     reasoning: Boolean(plan.reasoning),
     deepResearch: Boolean(plan.deepResearch),
     priorityQueue: Boolean(plan.priorityQueue),
+    monthlyCreds: plan.monthlyCreds,
+    dailyCreds: plan.dailyCreds,
+    signupBonusCreds: SIGNUP_BONUS_CREDS,
+    maxCredsBalance: getMaxCredsBalance(env),
+    passDurationSeconds: PASS_DURATION_SECONDS,
     windows: plan.windows.map((window) => ({
       id: window.id,
       label: window.label,

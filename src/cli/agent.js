@@ -634,6 +634,7 @@ export async function runAgent({
           reasoning,
           maxTokens: maxOutput,
           sessionId: chatId,
+          autoUnlock: Boolean(config?.autoUnlockModels),
           signal,
           timeoutMs: chatTimeoutMsFromConfig(config),
           onEvent: (event, data) => {

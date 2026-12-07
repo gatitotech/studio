@@ -316,6 +316,7 @@ export function createComputerAgentManager({ computer, config, api = null, getAp
           messages: prunedMessages,
           tools: workerToolDefs,
           sessionId: session.chatId || session.id,
+          autoUnlock: Boolean(config?.autoUnlockModels),
           signal,
           timeoutMs: chatTimeoutMsFromConfig(config),
           onEvent: (event, data) => {

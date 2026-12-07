@@ -38,6 +38,12 @@ import {
 } from './tui/render.js';
 import { openExternalUrl, PLAN_URL } from './openUrl.js';
 import {
+  PASS_EXPIRY_WARNING_MS,
+  formatCreds,
+  formatPassCost,
+  formatPassRemaining,
+} from '../shared/credsConfig.js';
+import {
   createStyler,
   GLYPHS,
   SPINNER,
@@ -182,6 +188,7 @@ export class App {
     this.terminal = new Terminal();
     this.plan = me?.plan || { id: 'free', displayName: 'Free', windows: [] };
     this.quota = me?.quota || null;
+    this.creds = me?.creds || null;
     this.folders = [];
     this.recentChats = [];
     this.openTabIds = [];
@@ -192,7 +199,7 @@ export class App {
     this.messages = [];
     this.todos = [];
     this.cwd = process.cwd();
-    this.modelId = config.defaultModel || this.defaultModel || 'gatita-fast';
+    this.modelId = config.defaultModel || this.defaultModel || 'gatita-light';
     this.reasoning = config.reasoning || 'off';
     this.input = '';
     this.cursor = 0;
@@ -1102,13 +1109,20 @@ export class App {
 
   async refreshAccount() {
     try {
-      const me = await this.client.me({ timeoutMs: 15_000 });
+      const [me, models] = await Promise.all([
+        this.client.me({ timeoutMs: 15_000 }),
+        this.client.models({ timeoutMs: 15_000 }).catch(() => null),
+      ]);
       this.me = me;
       this.plan = me.plan;
       this.quota = me.quota;
+      this.creds = me.creds || this.creds;
+      if (Array.isArray(models?.data)) this.models = models.data;
       this.online = true;
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
+      if (error instanceof ApiError && error.status === 426) {
+        this.setFlash(error.message || 'Update required. Run gatita-studio update.', 'danger');
+      } else if (error instanceof ApiError && error.status === 401) {
         this.setFlash('Session expired. Run gatita-studio login.', 'danger');
       } else {
         this.online = false;
@@ -1117,7 +1131,42 @@ export class App {
     this.requestRender();
   }
 
-  async sendPrompt(rawText, { images: attachedImages = null } = {}) {
+  activePassFor(modelId) {
+    const now = Date.now();
+    const fromCreds = this.creds?.passesByModel?.[modelId];
+    if (fromCreds && Number(fromCreds.unlockedUntil) > now) return fromCreds;
+    const mod = this.models.find((m) => m.id === modelId);
+    if (mod?.activePass && Number(mod.activePass.unlockedUntil) > now) return mod.activePass;
+    return null;
+  }
+
+  async claimDailyCreds() {
+    this.setFlash('Claiming daily Creds…', 'muted');
+    try {
+      const res = await this.client.claimDailyCreds();
+      if (res.creds) this.creds = res.creds;
+      await this.refreshAccount();
+      this.setFlash(`Claimed +${res.credited} Creds! Balance: ${formatCreds(res.balance)}.`, 'success');
+    } catch (error) {
+      const tone = error?.code === 'daily_already_claimed' || error?.code === 'creds_cap_reached' ? 'warning' : 'danger';
+      this.setFlash(error?.message || 'Could not claim daily Creds.', tone);
+    }
+  }
+
+  openUnlockPassDialog({ model, cost, balance, onUnlocked }) {
+    const passCost = Math.max(0, Math.trunc(Number(cost ?? model?.passCost ?? 0)));
+    const curBal = Math.max(0, Math.trunc(Number(balance ?? this.creds?.balance ?? 0)));
+    this.openDialog({
+      type: 'unlock-pass',
+      model,
+      cost: passCost,
+      balance: curBal,
+      autoUnlock: Boolean(this.config.autoUnlockModels),
+      onUnlocked,
+    });
+  }
+
+  async sendPrompt(rawText, { images: attachedImages = null, skipPassCheck = false } = {}) {
     const text = String(rawText || '').trim();
     if (!text || this.running) return;
     this.lastError = null;
@@ -1129,6 +1178,22 @@ export class App {
     if (!model.available) {
       this.setFlash(`${model.name} needs ${model.requiredPlan}.`, 'warning');
       return;
+    }
+    const passCost = Math.max(0, Math.trunc(Number(model.passCost ?? 0)));
+    const activePass = passCost === 0 ? true : Boolean(this.activePassFor(model.id));
+    if (!activePass && !skipPassCheck) {
+      const balance = Math.max(0, Math.trunc(Number(this.creds?.balance ?? 0)));
+      if (!this.config.autoUnlockModels || balance < passCost) {
+        this.openUnlockPassDialog({
+          model,
+          cost: passCost,
+          balance,
+          onUnlocked: async () => {
+            await this.sendPrompt(text, { images: attachedImages, skipPassCheck: true });
+          },
+        });
+        return;
+      }
     }
     const images = Array.isArray(attachedImages)
       ? attachedImages.filter((image) => image?.dataUrl).slice(0, MAX_COMPOSER_IMAGES)
@@ -1402,124 +1467,104 @@ export class App {
   }
 
   async openUsageDialog() {
-    this.setFlash('Loading usage…', 'muted');
+    this.setFlash('Loading Creds…', 'muted');
     try {
-      const data = await this.client.usage(30);
+      const [data, credsData] = await Promise.all([
+        this.client.usage(30),
+        this.client.creds().catch(() => null),
+      ]);
+      if (credsData) {
+        this.creds = credsData;
+        data.creds = credsData;
+        data.transactions = credsData.transactions || data.transactions || [];
+      }
       this.openDialog({ type: 'usage', data, scroll: 0 });
     } catch (error) {
-      this.setFlash(error.message || 'Could not load usage.', 'danger');
+      this.setFlash(error.message || 'Could not load Creds.', 'danger');
     }
-  }
-
-  async useBankedReset() {
-    if (this.running) {
-      this.setFlash('Wait for the current turn to finish.', 'warning');
-      return;
-    }
-    let summary = null;
-    try {
-      summary = await this.client.usageResets();
-    } catch (error) {
-      this.setFlash(error?.message || 'Could not check banked resets.', 'danger');
-      return;
-    }
-    const count = Number(summary?.count || 0);
-    if (count <= 0) {
-      this.setFlash('No banked resets. An admin can grant you one.', 'warning');
-      return;
-    }
-    const oldest = Number(summary?.nextExpiresAt || 0);
-    const expiry = oldest ? ` · oldest expires in ${formatDuration(Math.max(0, oldest - Date.now()), { compact: true })}` : '';
-    this.confirm(`Use 1 banked reset? You have ${count}${expiry}. Limits refill immediately.`, async () => {
-      try {
-        const result = await this.client.consumeReset();
-        const left = Number(result?.bankedResets?.count ?? count - 1);
-        this.setFlash(`Usage limits reset. ${left} banked reset${left === 1 ? '' : 's'} left.`, 'success');
-        this.refreshAccount();
-        this.requestRender();
-      } catch (error) {
-        this.setFlash(error?.message || 'Could not reset usage.', 'danger');
-      }
-    });
   }
 
   async runAdminCommand(args) {
     const parts = String(args || '').trim().split(/\s+/).filter(Boolean);
     const sub = (parts.shift() || '').toLowerCase();
-    const rest = parts.join(' ');
 
-    if (sub === 'resets') {
+    if (sub === 'reset' || sub === 'grant-reset' || sub === 'resets') {
+      this.setFlash('Usage resets were replaced by Creds. Use: /admin grant <email|all|paid|free|plus|pro> <amount> [reason] · /admin grants', 'warning');
+      return;
+    }
+
+    if (sub === 'grants' || sub === 'history' || sub === 'log') {
       try {
-        const data = await this.client.adminListResets();
+        const data = await this.client.adminListCredGrants({ limit: 30 });
         const rows = (data?.data || []).map((entry) => {
-          const scope = entry.scope === 'global' ? `global · ${entry.audience}` : `user ${entry.userId}`;
           const when = entry.createdAt ? new Date(entry.createdAt).toLocaleString() : '';
-          const by = entry.createdBy != null ? ` · by ${entry.createdBy}` : '';
-          const why = entry.reason ? ` · ${entry.reason}` : '';
-          return `${when}  ${scope}${by}${why}`;
+          const who = entry.email || `user ${entry.userId}`;
+          const amt = entry.amount >= 0 ? `+${entry.amount}` : `${entry.amount}`;
+          const aud = entry.audience ? ` (${entry.audience})` : '';
+          const by = entry.grantedBy != null ? ` · by ${entry.grantedBy}` : '';
+          const why = entry.note ? ` · ${entry.note}` : '';
+          return `${when}  ${amt} Creds  ${who}${aud}${by}${why}`;
         });
-        this.openDialog({ type: 'text', title: 'usage resets', body: rows.length ? rows : ['No resets yet.'], scroll: 0 });
+        this.openDialog({ type: 'text', title: 'creds grants', body: rows.length ? rows : ['No Creds grants yet.'], scroll: 0 });
       } catch (error) {
-        this.setFlash(error?.message || 'Could not list resets.', 'danger');
+        this.setFlash(error?.message || 'Could not list Creds grants.', 'danger');
       }
       return;
     }
 
-    if (sub === 'reset') {
-      const audience = (parts.shift() || 'all').toLowerCase();
-      if (audience !== 'all' && audience !== 'paid') {
-        this.setFlash('Usage: /admin reset all|paid [reason]', 'warning');
-        return;
-      }
-      const reason = parts.join(' ') || 'manual reset';
-      const label = audience === 'paid' ? 'all PAID users (Plus + Pro)' : 'ALL USERS';
-      this.confirm(`Reset usage limits for ${label}? This cannot be undone.`, async () => {
-        try {
-          const result = await this.client.adminCreateReset({ audience, reason });
-          this.setFlash(`Usage reset for ${label} (${result?.audience || audience}).`, 'success');
-        } catch (error) {
-          this.setFlash(error?.message || 'Could not reset usage.', 'danger');
-        }
-      });
-      return;
-    }
-
-    if (sub === 'grant-reset') {
+    if (sub === 'grant' || sub === 'grant-creds' || sub === 'creds' || sub === 'give') {
       const target = (parts.shift() || '').toLowerCase();
-      if (!target) {
-        this.setFlash('Usage: /admin grant-reset <email|all|paid> [count] [reason]', 'warning');
+      const amount = Math.trunc(Number(parts.shift()));
+      const reason = parts.join(' ').trim();
+      const validAudiences = new Set(['all', 'paid', 'free', 'plus', 'pro']);
+
+      if (!target || !Number.isFinite(amount) || amount < 1) {
+        this.setFlash('Usage: /admin grant <email|all|paid|free|plus|pro> <amount> [reason]', 'warning');
         return;
       }
-      let count = Number(parts[0]);
-      if (!Number.isFinite(count) || count < 1) count = 1;
-      else parts.shift();
-      const reason = parts.join(' ') || '';
-      if (target === 'all' || target === 'paid') {
-        const recipients = target === 'paid' ? 'all paid users (Plus + Pro)' : 'EVERY account';
-        this.confirm(`Grant ${count} banked reset${count === 1 ? '' : 's'} to ${recipients}?`, async () => {
+
+      if (validAudiences.has(target)) {
+        const labelMap = {
+          all: 'ALL users',
+          paid: 'all PAID users (Plus + Pro)',
+          free: 'all FREE users',
+          plus: 'all PLUS users',
+          pro: 'all PRO users',
+        };
+        const recipientsLabel = labelMap[target] || target;
+        this.confirm(`Grant +${amount} Creds to ${recipientsLabel}? (Capped at 5,000 per account.)`, async () => {
           try {
-            const result = await this.client.adminGrantResets({ audience: target, count, reason });
-            this.setFlash(`Granted ${result?.granted ?? count} banked resets across ${result?.recipients ?? '?'} accounts.`, 'success');
+            const result = await this.client.adminGrantCreds({ audience: target, amount, reason });
+            const count = result?.creditedRecipients ?? result?.recipients ?? '?';
+            const total = result?.totalCredited ?? amount;
+            const cappedNote = result?.skippedAtCap ? ` (${result.skippedAtCap} already at cap)` : '';
+            this.setFlash(`Granted +${amount} Creds (${total} total) to ${count} ${target} account${count === 1 ? '' : 's'}${cappedNote}.`, 'success');
+            this.refreshAccount();
           } catch (error) {
-            this.setFlash(error?.message || 'Could not grant resets.', 'danger');
+            this.setFlash(error?.message || 'Could not grant Creds.', 'danger');
           }
         });
         return;
       }
+
       if (!target.includes('@')) {
-        this.setFlash('Provide an email, or "all" / "paid" to grant to an audience.', 'warning');
+        this.setFlash('Provide an email, or an audience: all, paid, free, plus, pro.', 'warning');
         return;
       }
+
       try {
-        const result = await this.client.adminGrantResets({ email: target, count, reason });
-        this.setFlash(`Granted ${result?.granted ?? count} banked reset${count === 1 ? '' : 's'} to ${target}.`, 'success');
+        const result = await this.client.adminGrantCreds({ email: target, amount, reason });
+        const credited = result?.credited ?? amount;
+        const capNote = result?.capped ? ` (capped at ${result.maxBalance})` : '';
+        this.setFlash(`Granted +${credited} Creds to ${target}${capNote} · balance ${result?.balance ?? '?'}.`, 'success');
+        this.refreshAccount();
       } catch (error) {
-        this.setFlash(error?.message || 'Could not grant resets.', 'danger');
+        this.setFlash(error?.message || 'Could not grant Creds.', 'danger');
       }
       return;
     }
 
-    this.setFlash('Admin commands: /admin reset all|paid [reason] · /admin grant-reset <email|all|paid> [count] [reason] · /admin resets', 'warning');
+    this.setFlash('Admin commands: /admin grant <email|all|paid|free|plus|pro> <amount> [reason] · /admin grants', 'warning');
   }
 
   openDialog(dialog) {
@@ -1859,6 +1904,7 @@ export class App {
           this.me = me;
           this.plan = me?.plan || this.plan;
           this.quota = me?.quota || this.quota;
+          this.creds = me?.creds || this.creds;
           this.models = models?.data || this.models;
           this.defaultModel = models?.defaultModel || this.defaultModel;
           this.online = true;
@@ -3027,9 +3073,9 @@ export class App {
           this.requestRender();
         }
         return;
-      case 'use-banked-reset':
+      case 'claim-daily-creds':
         this.closeDialog();
-        void this.useBankedReset();
+        void this.claimDailyCreds();
         return;
       case 'palette-tab':
         if (this.dialog?.type === 'palette') {
@@ -3375,6 +3421,49 @@ export class App {
     }
     if (dialog.type === 'ask') {
       this.handleAskKey(key);
+      return;
+    }
+    if (dialog.type === 'unlock-pass') {
+      const letter = (key.name === 'char' || key.name === 'text') ? String(key.text || '').toLowerCase() : '';
+      const canAfford = dialog.balance >= dialog.cost;
+      if (key.name === 'escape' || letter === 'n') {
+        this.closeDialog();
+        return;
+      }
+      if (letter === 'a' && canAfford) {
+        dialog.autoUnlock = !dialog.autoUnlock;
+        this.requestRender();
+        return;
+      }
+      if (letter === 'c' && this.creds?.canClaimDaily) {
+        this.closeDialog();
+        void this.claimDailyCreds();
+        return;
+      }
+      if (letter === 'l') {
+        this.closeDialog();
+        this.selectModel('gatita-light');
+        return;
+      }
+      if ((key.name === 'enter' || letter === 'y') && canAfford) {
+        const target = dialog.model;
+        const onUnlocked = dialog.onUnlocked;
+        if (dialog.autoUnlock !== Boolean(this.config.autoUnlockModels)) {
+          this.config.autoUnlockModels = dialog.autoUnlock;
+          saveConfig(this.config);
+        }
+        this.closeDialog();
+        this.setFlash(`Unlocking ${target.name}…`, 'muted');
+        void this.client.unlockPass(target.id).then(async (res) => {
+          if (res.creds) this.creds = res.creds;
+          await this.refreshAccount();
+          this.setFlash(`Unlocked ${target.name} for 1 hour (${formatCreds(res.balance)} left).`, 'success');
+          if (typeof onUnlocked === 'function') await onUnlocked(res);
+        }).catch((err) => {
+          this.setFlash(err?.message || 'Could not unlock model.', 'danger');
+        });
+        return;
+      }
       return;
     }
     if (dialog.type === 'confirm') {
@@ -3754,20 +3843,31 @@ export class App {
       hovered: this.isHovered('open-plan:'),
     });
 
-    const usage = this.mostRestrictiveWindow();
-    const usagePct = Number(usage?.percent || 0);
-    const usageVariant = usagePct >= 90 ? 'danger' : usagePct >= 75 ? 'warning' : 'secondary';
-    const usageBtnText = usage
-      ? button(s, formatTokens(usage.remaining), {
-        variant: usageVariant,
-        icon: '◔',
+    const creds = this.creds || this.me?.creds;
+    const credsBalance = creds ? Math.max(0, Math.trunc(Number(creds.balance || 0))) : null;
+    const usageBtnText = credsBalance !== null
+      ? button(s, `${credsBalance.toLocaleString()} Creds`, {
+        variant: credsBalance === 0 ? 'warning' : 'secondary',
+        icon: '◈',
         hovered: this.isHovered('open-usage:'),
       })
       : '';
+    const claimBtnText = creds?.canClaimDaily
+      ? button(s, `+${creds.dailyGrant}`, {
+        variant: 'accent',
+        icon: '✦',
+        hovered: this.isHovered('claim-daily-creds:'),
+      })
+      : '';
 
-    const modelName = this.model()?.name || this.modelId;
-    const modelBtnText = button(s, truncateVisible(modelName, cols >= 96 ? 18 : 13), {
-      variant: 'secondary',
+    const activeModelObj = this.model();
+    const modelName = activeModelObj?.name || this.modelId;
+    const activeModelPass = this.activePassFor(this.modelId);
+    const activePassRem = activeModelPass ? Math.max(0, activeModelPass.unlockedUntil - Date.now()) : 0;
+    const passTag = activePassRem > 0 ? ` ${Math.ceil(activePassRem / 60_000)}m` : '';
+    const modelBtnVariant = activePassRem > 0 && activePassRem < PASS_EXPIRY_WARNING_MS ? 'warning' : 'secondary';
+    const modelBtnText = button(s, truncateVisible(`${modelName}${passTag}`, cols >= 96 ? 22 : 15), {
+      variant: modelBtnVariant,
       icon: '◆',
       trailing: '▾',
       hovered: this.isHovered('open-models:'),
@@ -3809,6 +3909,12 @@ export class App {
       text: planBtnText,
       hit: { type: 'open-plan' },
     });
+    if (claimBtnText && cols >= 96) {
+      rightSegments.push({
+        text: claimBtnText,
+        hit: { type: 'claim-daily-creds' },
+      });
+    }
     if (usageBtnText && cols >= 82) {
       rightSegments.push({
         text: usageBtnText,
@@ -4386,16 +4492,16 @@ export class App {
         model?.vision ? s.fg('info', 'vision') : '',
         model?.reasoningLevels?.length ? s.fg('accent2', `think ${reasoningLabel(this.reasoning)}`) : '',
       ].filter(Boolean).join(s.fg('faint', ' · '));
-      const usage = this.mostRestrictiveWindow();
+      const credsInfo = this.creds || this.me?.creds;
       const cardLines = [
         `${s.fg('faint', 'workspace')}  ${s.fg('text', truncateVisible(basenameForDisplay(this.cwd), Math.max(8, cardWidth - 18)))}`,
         `${s.fg('faint', 'model    ')}  ${s.fg('accent', model?.name || this.modelId)}  ${caps}`,
       ];
-      if (usage) {
-        const pct = Math.max(0, Math.min(100, Number(usage.percent) || 0));
-        const barW = Math.max(8, Math.min(16, cardWidth - 34));
-        const color = pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : 'accent';
-        cardLines.push(`${s.fg('faint', 'quota    ')}  ${progressBar(pct, barW, s, color)}  ${s.fg('muted', `${formatTokens(usage.remaining)} left`)}`);
+      if (credsInfo) {
+        const bal = Math.max(0, Math.trunc(Number(credsInfo.balance || 0)));
+        const maxBal = Math.max(50, Math.trunc(Number(credsInfo.maxBalance || 5000)));
+        const dailyNote = credsInfo.canClaimDaily ? s.fg('accent', ` · +${credsInfo.dailyGrant} daily ready (/claim)`) : '';
+        cardLines.push(`${s.fg('faint', 'creds    ')}  ${s.bold(s.fg('text', formatCreds(bal)))} ${s.fg('faint', `/ ${maxBal.toLocaleString()}`)}${dailyNote}`);
       }
       const mcpCount = this.mcp?.status?.()?.servers?.length || 0;
       const skillCount = (this.skills || []).length;
@@ -4421,7 +4527,7 @@ export class App {
         let rowHit = null;
         if (boxIdx === 1) rowHit = [{ type: 'open-workspace', col: padLeftCol, width: cardWidth }];
         else if (boxIdx === 2) rowHit = [{ type: 'open-models', col: padLeftCol, width: cardWidth }];
-        else if (boxIdx === 3 && usage) rowHit = [{ type: 'open-usage', col: padLeftCol, width: cardWidth }];
+        else if (boxIdx === 3 && credsInfo) rowHit = [{ type: 'open-usage', col: padLeftCol, width: cardWidth }];
         pushLine(`${padLeft}${boxLine}`, rowHit);
       });
     } else {
@@ -5091,6 +5197,49 @@ export class App {
         hits,
       });
     }
+    if (dialog.type === 'unlock-pass') {
+      const letter = (key.name === 'char' || key.name === 'text') ? String(key.text || '').toLowerCase() : '';
+      const canAfford = dialog.balance >= dialog.cost;
+      if (key.name === 'escape' || letter === 'n') {
+        this.closeDialog();
+        return;
+      }
+      if (letter === 'a' && canAfford) {
+        dialog.autoUnlock = !dialog.autoUnlock;
+        this.requestRender();
+        return;
+      }
+      if (letter === 'c' && this.creds?.canClaimDaily) {
+        this.closeDialog();
+        void this.claimDailyCreds();
+        return;
+      }
+      if (letter === 'l') {
+        this.closeDialog();
+        this.selectModel('gatita-light');
+        return;
+      }
+      if ((key.name === 'enter' || letter === 'y') && canAfford) {
+        const target = dialog.model;
+        const onUnlocked = dialog.onUnlocked;
+        if (dialog.autoUnlock !== Boolean(this.config.autoUnlockModels)) {
+          this.config.autoUnlockModels = dialog.autoUnlock;
+          saveConfig(this.config);
+        }
+        this.closeDialog();
+        this.setFlash(`Unlocking ${target.name}…`, 'muted');
+        void this.client.unlockPass(target.id).then(async (res) => {
+          if (res.creds) this.creds = res.creds;
+          await this.refreshAccount();
+          this.setFlash(`Unlocked ${target.name} for 1 hour (${formatCreds(res.balance)} left).`, 'success');
+          if (typeof onUnlocked === 'function') await onUnlocked(res);
+        }).catch((err) => {
+          this.setFlash(err?.message || 'Could not unlock model.', 'danger');
+        });
+        return;
+      }
+      return;
+    }
     if (dialog.type === 'confirm') {
       const actions = placeSegments([
         {
@@ -5348,39 +5497,79 @@ export class App {
         hits,
       });
     }
+    if (dialog.type === 'unlock-pass') {
+      const canAfford = dialog.balance >= dialog.cost;
+      const after = Math.max(0, dialog.balance - dialog.cost);
+      const body = canAfford
+        ? [
+          s.fg('text', `Unlock ${dialog.model.name} for 1 hour (${formatCreds(dialog.cost)})?`),
+          '',
+          `${s.fg('faint', 'Duration')}  ${s.fg('text', '1 hour unlimited messages')}`,
+          `${s.fg('faint', 'Balance ')}  ${s.fg('text', `${formatCreds(dialog.balance)} -> ${formatCreds(after)}`)}`,
+          '',
+          `${s.fg(dialog.autoUnlock ? 'success' : 'faint', dialog.autoUnlock ? '[x]' : '[ ]')} ${s.fg('text', 'Auto-unlock next time')}  ${s.fg('faint', '(press a to toggle)')}`,
+        ]
+        : [
+          s.fg('warning', `You need ${formatCreds(dialog.cost)} to unlock ${dialog.model.name} for 1 hour.`),
+          `${s.fg('faint', 'Current balance:')} ${s.fg('text', formatCreds(dialog.balance))}`,
+          '',
+          this.creds?.canClaimDaily ? s.fg('accent', `Press c to claim +${this.creds.dailyGrant} daily Creds.`) : '',
+          s.fg('muted', 'Press l to switch to Gatita Light (Free).'),
+        ].filter(Boolean);
+      return band({
+        title: canAfford ? `unlock ${dialog.model.name}` : 'not enough creds',
+        subtitle: formatPassCost(dialog.cost),
+        body,
+        footer: canAfford
+          ? 'enter unlock & send · a toggle auto-unlock · l use gatita light · esc cancel'
+          : 'c claim daily · l use gatita light · esc close',
+      });
+    }
     if (dialog.type === 'usage') {
       const data = dialog.data;
+      const creds = data.creds || this.creds || {};
+      const bal = Math.max(0, Math.trunc(Number(creds.balance || 0)));
+      const maxBal = Math.max(50, Math.trunc(Number(creds.maxBalance || 5000)));
+      const dailyGrant = Number(creds.dailyGrant || this.plan?.dailyCreds || 5);
+      const monthlyGrant = Number(creds.monthlyGrant || this.plan?.monthlyCreds || 0);
       const body = [];
       const hits = new Map();
-      for (const window of data.windows || []) {
-        const pct = Math.max(0, Math.min(100, Number(window.percent) || 0));
-        const barColor = pct >= 90 ? 'danger' : pct >= 75 ? 'warning' : 'accent';
-        body.push(`${s.bold(s.fg('text', window.label.padEnd(8)))} ${progressBar(pct, 24, s, barColor)} ${s.fg('muted', `${formatTokens(window.used)} / ${formatTokens(window.limit)}`)}`);
-        if (window.resetAt) body.push(`  ${s.fg('faint', `${pct.toFixed(pct < 10 ? 1 : 0)}% used · resets in ${formatDuration(Math.max(0, window.resetAt - Date.now()), { compact: true })}`)}`);
+
+      body.push(`${s.bold(s.fg('accent', formatCreds(bal)))}  ${s.fg('faint', `/ ${maxBal.toLocaleString()} cap · +${dailyGrant}/day${monthlyGrant > 0 ? ` · +${monthlyGrant}/mo` : ''}`)}`);
+      if (creds.canClaimDaily) {
+        body.push(s.fg('success', `Daily Creds ready: +${dailyGrant} Creds (run /claim or click below)`));
+      } else if (creds.atCap) {
+        body.push(s.fg('warning', `Balance is at the ${maxBal.toLocaleString()} Creds cap.`));
+      } else if (creds.nextDailyClaimAt) {
+        body.push(s.fg('faint', `Daily Creds claimed today · resets in ${formatDuration(Math.max(0, creds.nextDailyClaimAt - Date.now()), { compact: true })}`));
       }
-      const banked = data.bankedResets;
-      if (banked) {
-        body.push('');
-        if (banked.count > 0) {
-          const expiry = banked.nextExpiresAt
-            ? `oldest expires in ${formatDuration(Math.max(0, banked.nextExpiresAt - Date.now()), { compact: true })}`
-            : '';
-          body.push(`${s.fg('accent', '◆')} ${s.fg('text', `banked resets: ${banked.count}`)}  ${s.fg('faint', expiry)}`);
-        } else {
-          body.push(`${s.fg('faint', 'no banked resets')}`);
-        }
-      }
+
+      const activePasses = (creds.activePasses || []).filter((p) => Number(p.unlockedUntil) > Date.now());
       body.push('');
-      body.push(`${s.fg('muted', `Last 30 days: ${formatTokens(data.totals.tokens)} tokens across ${plural(data.totals.requests, 'request')}`)}`);
-      const usageModels = (data.models || []).slice(0, 6);
-      if (usageModels.length) {
+      body.push(s.fg('muted', 'Active 1-hour passes'));
+      if (activePasses.length) {
+        for (const p of activePasses) {
+          const rem = Math.max(0, Number(p.unlockedUntil) - Date.now());
+          const tone = rem < PASS_EXPIRY_WARNING_MS ? 'warning' : 'success';
+          const modName = this.models.find((m) => m.id === p.modelId)?.name || p.modelId;
+          body.push(`  ${s.fg(tone, '●')} ${s.fg('text', modName.padEnd(18))} ${s.fg(tone, `Active · ${formatPassRemaining(rem)}`)}`);
+        }
+      } else {
+        body.push(`  ${s.fg('faint', 'None active right now (Gatita Light is always free)')}`);
+      }
+
+      const txs = (data.transactions || []).slice(0, 8);
+      if (txs.length) {
         body.push('');
-        const maxTok = Math.max(1, ...usageModels.map((m) => Number(m.tokens) || 0));
-        for (const model of usageModels) {
-          const share = Math.round(((Number(model.tokens) || 0) / maxTok) * 100);
-          body.push(`  ${s.fg('text', model.modelId.padEnd(16))} ${progressBar(share, 12, s, 'info')} ${s.fg('muted', formatTokens(model.tokens).padStart(7))}  ${s.fg('faint', plural(model.requests, 'request'))}`);
+        body.push(s.fg('muted', 'Recent Creds ledger'));
+        for (const tx of txs) {
+          const amt = Math.trunc(Number(tx.amount || 0));
+          const amtText = `${amt >= 0 ? '+' : ''}${amt}`.padStart(6);
+          const color = amt >= 0 ? 'success' : 'muted';
+          body.push(`  ${s.fg(color, amtText)}  ${s.fg('text', tx.reason.replace(/_/g, ' ').padEnd(16))} ${s.fg('faint', tx.meta?.modelId || '')}`);
         }
       }
+
       body.push('');
       const usageButtons = [
         {
@@ -5393,14 +5582,14 @@ export class App {
           hit: { type: 'open-plan' },
         },
       ];
-      if (banked?.count > 0) {
+      if (creds.canClaimDaily) {
         usageButtons.push({
-          text: button(s, 'Use Banked Reset', {
-            variant: 'secondary',
-            icon: '↻',
-            hovered: this.isHovered('use-banked-reset:'),
+          text: button(s, `Claim +${dailyGrant} Daily`, {
+            variant: 'accent',
+            icon: '+',
+            hovered: this.isHovered('claim-daily-creds:'),
           }),
-          hit: { type: 'use-banked-reset' },
+          hit: { type: 'claim-daily-creds' },
         });
       }
       const actionLayout = placeSegments(usageButtons, { startCol: 0, gap: 2 });
@@ -5413,10 +5602,10 @@ export class App {
         hits.set(actionLineIdx - start, actionLayout.hits);
       }
       return band({
-        title: 'usage',
+        title: 'creds & passes',
         subtitle: (data.plan?.displayName || this.plan?.displayName || 'Free').replace(/^Gatita\s+/i, '').toLowerCase(),
         body: body.slice(start),
-        footer: '/reset uses a banked reset · ↑↓ scroll · esc close',
+        footer: '/claim claims daily Creds · ↑↓ scroll · esc close',
         hits,
       });
     }
@@ -5482,13 +5671,26 @@ export class App {
         const marker = selected ? s.fg('accent', '▎') : active ? s.fg('success', '●') : ' ';
         const nameCol = padEndVisible(model.name, 14);
         const name = active ? s.bold(s.fg('accent', nameCol)) : s.fg(selected ? 'text' : 'muted', nameCol);
+        const passCost = Math.max(0, Math.trunc(Number(model.passCost ?? 0)));
+        const pass = this.activePassFor(model.id);
+        const passRem = pass ? Math.max(0, Number(pass.unlockedUntil) - Date.now()) : 0;
+        const costPill = passCost === 0
+          ? s.pill('success', 'successBg', 'Free')
+          : s.pill('muted', 'surface3', formatPassCost(passCost));
+        const activePill = passRem > 0
+          ? s.pill(
+            passRem < PASS_EXPIRY_WARNING_MS ? 'warning' : 'success',
+            passRem < PASS_EXPIRY_WARNING_MS ? 'warningBg' : 'successBg',
+            `Active · ${formatPassRemaining(passRem)}`,
+          )
+          : '';
         const badges = [
-          model.tools ? s.pill('muted', 'surface3', 'tools') : s.pill('faint', 'surface2', 'chat'),
-          model.vision ? s.pill('info', 'infoBg', 'vision') : '',
+          costPill,
+          activePill,
           model.reasoningLevels.length ? s.pill('accent2', 'accent2Bg', `think ${model.reasoningLevels.join('/')}`) : '',
           model.available ? '' : s.pill('warning', 'warningBg', `needs ${model.requiredPlan}`),
         ].filter(Boolean).join(' ');
-        body.push(highlightRow(`${marker} ${name} ${s.fg('faint', formatTokens(model.contextWindow).padStart(6))} ${badges}`, selected));
+        body.push(highlightRow(`${marker} ${name} ${badges}`, selected));
       });
       const focusedModel = visible[selectedIdx];
       if (focusedModel?.description) {
